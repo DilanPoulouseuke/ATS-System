@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="hero">
+  <h1>Is your resume getting past the ATS?</h1>
+  <p>Upload your resume, paste the job description, and get a transparent score, exact skill gaps, and a tailored copy in its original format (PDF, DOCX, or TXT).</p>
+</section>
+<form class="card form" method="POST" action="{{ url_for('analyze') }}" enctype="multipart/form-data" id="analyze-form">
+  <label for="resume_file">1. Resume <small>(PDF, DOCX or TXT, max 5 MB)</small></label>
+  <div class="dropzone" id="dropzone">
+    <input type="file" id="resume_file" name="resume_file" accept=".pdf,.docx,.txt" required>
+    <p class="drop-title" id="drop-label">Drop your resume here or click to browse</p>
+    <p class="muted small" id="file-meta">Supported: PDF, DOCX, TXT &middot; Parsed locally and deleted after 1 hour</p>
+  </div>
+
+  <div class="label-row">
+    <label for="job_description">2. Job description</label>
+    <span class="muted small" id="jd-count">0 words (min 20)</span>
+  </div>
+  <textarea id="job_description" name="job_description" rows="10" placeholder="Paste the full job posting here..." required></textarea>
+  <button type="submit" id="submit-btn">Analyze my resume</button>
+</form>
+
+<section class="grid3 features">
+  <div class="card compact">
+    <h3>Transparent score</h3>
+    <p class="muted small">Every point traces to hard skills, keywords, similarity, sections, contact info, and writing quality.</p>
+  </div>
+  <div class="card compact">
+    <h3>Format-preserving edits</h3>
+    <p class="muted small">Safe bullet rewrites and verified skill additions stay inside your original PDF, DOCX, or TXT layout.</p>
+  </div>
+  <div class="card compact">
+    <h3>100% offline</h3>
+    <p class="muted small">No API keys, no external calls, and automatic 1-hour expiry for temporary uploads.</p>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    var input = document.getElementById("resume_file");
+    var zone = document.getElementById("dropzone");
+    var label = document.getElementById("drop-label");
+    var meta = document.getElementById("file-meta");
+    var jd = document.getElementById("job_description");
+    var jdCount = document.getElementById("jd-count");
+
+    function updateFile(file) {
+      if (!file) {
+        label.textContent = "Drop your resume here or click to browse";
+        meta.textContent = "Supported: PDF, DOCX, TXT · Parsed locally and deleted after 1 hour";
+        zone.classList.remove("has-file", "too-large");
+        return;
+      }
+      var mb = file.size / (1024 * 1024);
+      label.textContent = file.name;
+      if (mb > 5) {
+        meta.textContent = mb.toFixed(2) + " MB — exceeds 5 MB upload limit";
+        zone.classList.add("too-large");
+        zone.classList.remove("has-file");
+      } else {
+        meta.textContent = mb.toFixed(2) + " MB — ready to analyze";
+        zone.classList.add("has-file");
+        zone.classList.remove("too-large");
+      }
+    }
+
+    input.addEventListener("change", function () {
+      updateFile(input.files && input.files[0]);
+    });
+
+    ["dragenter", "dragover"].forEach(function (ev) {
+      zone.addEventListener(ev, function (e) {
+        e.preventDefault();
+        zone.classList.add("dragging");
+      });
+    });
+    ["dragleave", "drop"].forEach(function (ev) {
+      zone.addEventListener(ev, function (e) {
+        e.preventDefault();
+        zone.classList.remove("dragging");
+      });
+    });
+    zone.addEventListener("drop", function (e) {
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        input.files = e.dataTransfer.files;
+        updateFile(e.dataTransfer.files[0]);
+      }
+    });
+
+    function updateWords() {
+      var trimmed = jd.value.trim();
+      var words = trimmed ? trimmed.split(/\s+/).length : 0;
+      jdCount.textContent = words + " words" + (words < 20 ? " (min 20)" : " — ready");
+      jdCount.classList.toggle("ready", words >= 20);
+    }
+    jd.addEventListener("input", updateWords);
+    updateWords();
+  })();
+</script>
+{% endblock %}

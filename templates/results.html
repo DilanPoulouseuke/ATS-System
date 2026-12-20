@@ -1,0 +1,202 @@
+{% extends "base.html" %}
+{% block title %}Results - ATS Resume Analyzer{% endblock %}
+{% block content %}
+{% set tone = 'good' if r.total >= 75 else ('ok' if r.total >= 55 else 'bad') %}
+{% set hard_item = (r.breakdown | selectattr('name', 'equalto', 'Hard skills') | list | first) %}
+{% set hard_weight = hard_item.weight if hard_item else 0 %}
+{% set hard_total = (r.hard_found | length) + (r.hard_missing | length) %}
+
+<section class="grid2">
+  <div class="card scorecard {{ tone }}">
+    <div class="ring" id="score-ring" style="--p: {{ r.total }}"><span id="score-value">{{ r.total }}</span></div>
+    <div>
+      <h2>{{ r.band }}</h2>
+      <p class="muted">out of 100 &middot; {{ r.words }} words</p>
+      <p class="muted small">{{ contact.name or 'Name not detected' }} &middot; {{ contact.email or 'no email' }} &middot; {{ contact.phone or 'no phone' }}</p>
+      {% if contact.links %}
+        <p class="muted small">{{ contact.links | join(' · ') }}</p>
+      {% endif %}
+      <p class="projected hidden" id="projected-note"></p>
+    </div>
+  </div>
+  <div class="card actions no-print">
+    <h3>Take it with you</h3>
+    <button type="submit" form="tailor-form" class="btn">Download tailored resume ({{ file_ext[1:]|upper }})</button>
+    <div class="btn-row">
+      <a class="btn ghost" href="{{ url_for('download_report', token=token) }}">Report (.json)</a>
+      <button type="button" class="btn ghost" onclick="window.print()">Print summary</button>
+    </div>
+    <a class="btn ghost subtle" href="{{ url_for('index') }}">Analyze another resume</a>
+    <p class="muted small">Applies the skills and bullet rewrites checked below. Only verified technical skills are inserted into the Skills section.</p>
+  </div>
+</section>
+
+<form class="card no-print" id="tailor-form" method="POST" action="{{ url_for('download_resume', token=token) }}"
+      data-base-score="{{ r.total }}"
+      data-hard-weight="{{ hard_weight }}"
+      data-hard-total="{{ hard_total }}">
+  <input type="hidden" name="has_rewrite_controls" value="1">
+  <div class="section-head">
+    <h3>Tailor your resume</h3>
+    {% if r.hard_missing %}
+    <div class="mini-actions">
+      <button type="button" class="link-btn" data-toggle-group="add" data-checked="true">Select all skills</button>
+      <button type="button" class="link-btn" data-toggle-group="add" data-checked="false">Clear</button>
+    </div>
+    {% endif %}
+  </div>
+  <p class="muted small">Select only skills that accurately describe your experience. Checking skills updates the projected score preview above.</p>
+  {% if r.hard_missing %}
+    <p class="label">Missing technical skills</p>
+    <div class="pick-grid">
+      {% for s in r.hard_missing %}
+        <label class="pick"><input type="checkbox" name="add" value="{{ s }}" class="skill-check"> <span>{{ s }}</span></label>
+      {% endfor %}
+    </div>
+  {% else %}
+    <p class="muted small">No missing technical skills detected.</p>
+  {% endif %}
+  {% if r.kw_missing or r.soft_missing %}
+    <p class="muted small">Job-description keywords and soft skills are shown below as guidance, and aren't auto-inserted into your Skills section.</p>
+  {% endif %}
+
+  {% if w.rewrites %}
+    <div class="section-head sub">
+      <p class="label">Bullet rewrites to apply ({{ w.rewrites|length }})</p>
+      <div class="mini-actions">
+        <button type="button" class="link-btn" data-toggle-group="rewrite" data-checked="true">All</button>
+        <button type="button" class="link-btn" data-toggle-group="rewrite" data-checked="false">None</button>
+      </div>
+    </div>
+    <div class="rewrite-list">
+      {% for old, new in w.rewrites %}
+      <label class="rewrite-item">
+        <input type="checkbox" name="rewrite" value="{{ loop.index0 }}" checked>
+        <div class="diff">
+          <p class="old">{{ old }}</p>
+          <p class="new">{{ new }}</p>
+        </div>
+      </label>
+      {% endfor %}
+    </div>
+    <p class="muted small">Add a measurable result to each rewrite (how much, how many, how fast). For PDFs, any rewrite that cannot fit safely on its original line is skipped instead of changing layout.</p>
+  {% endif %}
+
+  <button type="submit">Download tailored resume ({{ file_ext[1:]|upper }})</button>
+</form>
+
+{% set exp = r.get('experience_check') %}
+{% set edu = r.get('education_check') %}
+{% set warnings = r.get('layout_warnings', []) %}
+{% if (exp and exp.required) or (edu and edu.required) or warnings %}
+<section class="card">
+  <h3>Quick fit &amp; ATS checks</h3>
+  <div class="checks-list">
+    {% if exp and exp.required %}
+      <div class="check-row">
+        <strong>Experience</strong>
+        <span class="chip {{ 'ok' if exp.met is true else ('bad' if exp.met is false else '') }}">
+          {% if exp.estimated is not none %}~{{ exp.estimated }} yrs found vs {{ exp.required }}+ yrs requested{% else %}{{ exp.required }}+ yrs requested (not estimated){% endif %}
+        </span>
+      </div>
+    {% endif %}
+    {% if edu and edu.required %}
+      <div class="check-row">
+        <strong>Education</strong>
+        <span class="chip {{ 'ok' if edu.met is true else ('bad' if edu.met is false else '') }}">
+          {{ edu.required }} requested &middot; {{ edu.found or 'not detected' }}
+        </span>
+      </div>
+    {% endif %}
+    {% if warnings %}
+      <div class="check-warnings">
+        {% for msg in warnings %}
+          <p class="warn-line">{{ msg }}</p>
+        {% endfor %}
+      </div>
+    {% endif %}
+  </div>
+</section>
+{% endif %}
+
+<section class="card">
+  <h3>Score breakdown</h3>
+  {% for b in r.breakdown %}
+  <div class="row">
+    <div class="rowhead"><strong>{{ b.name }}</strong>
+      <span>{% if b.pct is none %}n/a{% else %}{{ b.points }} / {{ b.weight }} pts{% endif %}</span></div>
+    <div class="bar"><i style="width: {{ b.pct or 0 }}%"></i></div>
+    <small class="muted">{{ b.detail }}</small>
+  </div>
+  {% endfor %}
+</section>
+
+<section class="card">
+  <h3>What to fix first</h3>
+  {% if r.tips %}<ol class="tips">{% for t in r.tips %}<li>{{ t }}</li>{% endfor %}</ol>
+  {% else %}<p>Nothing major flagged. Nice.</p>{% endif %}
+</section>
+
+<section class="grid2">
+  <div class="card"><h3>Tech skills</h3>
+    <p class="label ok">In your resume</p><p>{% for s in r.hard_found %}<span class="chip ok">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
+    <p class="label bad">Missing</p><p>{% for s in r.hard_missing %}<span class="chip bad">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p></div>
+  <div class="card"><h3>Soft skills</h3>
+    <p class="label ok">In your resume</p><p>{% for s in r.soft_found %}<span class="chip ok">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
+    <p class="label bad">Missing</p><p>{% for s in r.soft_missing %}<span class="chip bad">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p></div>
+</section>
+
+<section class="card"><h3>Job-description keywords</h3>
+  <p class="label ok">Covered</p><p>{% for s in r.kw_found %}<span class="chip ok">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
+  <p class="label bad">Missing</p><p>{% for s in r.kw_missing %}<span class="chip bad">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
+</section>
+
+{% if w.no_metric_examples %}
+<section class="card"><h3>Bullets with no numbers</h3>
+  <ul>{% for b in w.no_metric_examples %}<li>{{ b }}</li>{% endfor %}</ul>
+</section>{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    var form = document.getElementById("tailor-form");
+    if (!form) return;
+    var base = parseFloat(form.dataset.baseScore || "0");
+    var hardWeight = parseFloat(form.dataset.hardWeight || "0");
+    var hardTotal = parseInt(form.dataset.hardTotal || "0", 10);
+    var note = document.getElementById("projected-note");
+
+    function updateProjected() {
+      var selected = form.querySelectorAll('input[name="add"]:checked').length;
+      if (!selected || !hardTotal || !hardWeight) {
+        note.classList.add("hidden");
+        note.textContent = "";
+        return;
+      }
+      var gain = (selected / hardTotal) * hardWeight;
+      var projected = Math.min(100, Math.round(base + gain));
+      var delta = projected - Math.round(base);
+      note.textContent = "Projected score with " + selected + " selected skill" + (selected === 1 ? "" : "s") + ": ~" + projected + " (+" + delta + " pts from hard skills)";
+      note.classList.remove("hidden");
+    }
+
+    form.querySelectorAll('input[name="add"]').forEach(function (el) {
+      el.addEventListener("change", updateProjected);
+    });
+
+    form.querySelectorAll("[data-toggle-group]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var group = btn.getAttribute("data-toggle-group");
+        var checked = btn.getAttribute("data-checked") === "true";
+        form.querySelectorAll('input[name="' + group + '"]').forEach(function (box) {
+          box.checked = checked;
+        });
+        updateProjected();
+      });
+    });
+
+    updateProjected();
+  })();
+</script>
+{% endblock %}
