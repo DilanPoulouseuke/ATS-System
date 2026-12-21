@@ -1,8 +1,12 @@
 {% extends "base.html" %}
 {% block content %}
 <section class="hero">
+  <span class="hero-eyebrow">
+    <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+    Local resume analyzer &amp; smart tailor
+  </span>
   <h1>Is your resume getting past the ATS?</h1>
-  <p>Upload your resume, paste the job description, and get a transparent score, exact skill gaps, and a tailored copy in its original format (PDF, DOCX, or TXT).</p>
+  <p>Upload your resume, paste a job description, and get a transparent 0&ndash;100 score, layout-aware skill placement, and a format-matched tailored copy.</p>
 </section>
 
 <div class="flash hidden" id="client-error" role="alert"></div>
@@ -10,43 +14,71 @@
 <form class="card form" method="POST" action="{{ url_for('analyze') }}" enctype="multipart/form-data" id="analyze-form" novalidate>
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 
-  <label for="resume_file">1. Resume <small>(PDF, DOCX or TXT, max 5 MB)</small></label>
-  <div class="dropzone" id="dropzone">
-    <input type="file" id="resume_file" name="resume_file" accept=".pdf,.docx,.txt" required>
-    <p class="drop-title" id="drop-label">Drop your resume here or click to browse</p>
-    <p class="muted small" id="file-meta">Supported: PDF, DOCX, TXT &middot; Parsed locally and deleted after 1 hour</p>
-  </div>
-
-  <div class="label-row">
-    <label for="job_description">2. Job description</label>
-    <span class="muted small" id="jd-count">0 words (min 20)</span>
-  </div>
-  <textarea id="job_description" name="job_description" rows="9" placeholder="Paste the full job posting here..." required></textarea>
-
-  <div class="grid2 compact-grid">
+  <div class="upload-grid">
     <div>
-      <label for="skill_pack">3. Role skill pack <small>(optional)</small></label>
-      <select id="skill_pack" name="skill_pack">
-        {% for key, label in skill_packs %}
-          <option value="{{ key }}">{{ label }}</option>
-        {% endfor %}
-      </select>
+      <label for="resume_file">1. Upload resume <small>(max 5 MB)</small></label>
+      <div class="dropzone" id="dropzone">
+        <input type="file" id="resume_file" name="resume_file" accept=".pdf,.docx,.txt" required>
+        <div class="drop-icon" id="drop-icon" aria-hidden="true">
+          <svg class="icon icon-lg" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+        </div>
+        <p class="drop-title" id="drop-label">Drop your resume here or click to browse</p>
+        <p class="muted small" id="file-meta">Parsed locally and deleted automatically after 1 hour</p>
+        <div class="format-pills" aria-hidden="true">
+          <span class="format-pill">PDF</span>
+          <span class="format-pill">DOCX</span>
+          <span class="format-pill">TXT</span>
+        </div>
+      </div>
+
+      <div class="grid2 compact-grid">
+        <div>
+          <label for="skill_pack">3. Role skill pack</label>
+          <select id="skill_pack" name="skill_pack">
+            {% for key, label in skill_packs %}
+              <option value="{{ key }}">{{ label }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div>
+          <label for="custom_skills">4. Extra skills <small>(optional)</small></label>
+          <input type="text" id="custom_skills" name="custom_skills" placeholder="e.g. Polars, Fastly, VBA">
+        </div>
+      </div>
     </div>
+
     <div>
-      <label for="custom_skills">4. Extra skills to check <small>(optional, comma-separated)</small></label>
-      <input type="text" id="custom_skills" name="custom_skills" placeholder="e.g. Polars, Fastly, Terraform">
+      <div class="label-row">
+        <label for="job_description">2. Job description</label>
+        <span class="word-pill" id="jd-count">0 / 20 words min</span>
+      </div>
+      <textarea id="job_description" name="job_description" rows="10" placeholder="Paste the full job posting here (requirements, responsibilities, preferred skills)..." required></textarea>
     </div>
   </div>
 
-  <button type="submit" id="submit-btn">Analyze my resume</button>
+  <div class="submit-bar">
+    <span class="submit-hint">
+      <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+      Never sent to a third party &middot; draft JD saved locally
+    </span>
+    <button type="submit" id="submit-btn" class="btn">
+      <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <span id="submit-label">Analyze my resume</span>
+    </button>
+  </div>
 </form>
 
 <section class="card hidden" id="history-card">
   <div class="section-head">
-    <h3>Recent local analyses</h3>
+    <h3>
+      <span class="card-title-icon" aria-hidden="true">
+        <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+      </span>
+      Recent local analyses
+    </h3>
     <button type="button" class="link-btn" id="clear-history">Clear history</button>
   </div>
-  <p class="muted small">Stored only in this browser. Links stay active for 1 hour after each analysis.</p>
+  <p class="muted small">Stored only in this browser. Report links stay active for 1 hour after each analysis.</p>
   <div class="history-wrap">
     <table class="history-table">
       <thead>
@@ -59,16 +91,31 @@
 
 <section class="grid3 features">
   <div class="card compact">
-    <h3>Transparent score</h3>
-    <p class="muted small">Every point traces to hard skills, keywords, similarity, sections, contact info, and writing quality.</p>
+    <span class="feature-icon" aria-hidden="true">
+      <svg class="icon" viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+    </span>
+    <div>
+      <h3>Transparent score</h3>
+      <p class="muted small">Every point traces to hard skills, keywords, similarity, sections, contact info, and writing quality.</p>
+    </div>
   </div>
   <div class="card compact">
-    <h3>Format-preserving edits</h3>
-    <p class="muted small">Safe bullet rewrites, PDF pre-flight checks, and a fallback ATS-safe DOCX generator.</p>
+    <span class="feature-icon" aria-hidden="true">
+      <svg class="icon" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+    </span>
+    <div>
+      <h3>Layout-aware tailoring</h3>
+      <p class="muted small">Routes skills into the right subheading, protects Certifications, and matches your font and colors.</p>
+    </div>
   </div>
   <div class="card compact">
-    <h3>100% offline</h3>
-    <p class="muted small">No API keys, no external calls, and automatic 1-hour expiry for temporary uploads.</p>
+    <span class="feature-icon" aria-hidden="true">
+      <svg class="icon" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+    </span>
+    <div>
+      <h3>100% offline</h3>
+      <p class="muted small">Zero API keys, zero external calls, and automatic 1-hour expiry for temporary uploads.</p>
+    </div>
   </div>
 </section>
 {% endblock %}
@@ -89,6 +136,8 @@
     var jd = document.getElementById("job_description");
     var jdCount = document.getElementById("jd-count");
     var errBox = document.getElementById("client-error");
+    var submitBtn = document.getElementById("submit-btn");
+    var submitLabel = document.getElementById("submit-label");
 
     function showError(msg) {
       if (!msg) {
@@ -109,7 +158,7 @@
       showError("");
       if (!file) {
         label.textContent = "Drop your resume here or click to browse";
-        meta.textContent = "Supported: PDF, DOCX, TXT · Parsed locally and deleted after 1 hour";
+        meta.textContent = "Parsed locally and deleted automatically after 1 hour";
         zone.classList.remove("has-file", "too-large");
         return;
       }
@@ -167,7 +216,7 @@
 
     function updateWords() {
       var words = countWords(jd.value);
-      jdCount.textContent = words + " words" + (words < 20 ? " (min 20)" : " — ready");
+      jdCount.textContent = words < 20 ? words + " / 20 words min" : words + " words · ready";
       jdCount.classList.toggle("ready", words >= 20);
       try {
         if (jd.value.trim()) sessionStorage.setItem(DRAFT_KEY, jd.value);
@@ -201,9 +250,15 @@
         return;
       }
       showError("");
+      if (submitBtn && submitLabel) {
+        submitBtn.disabled = true;
+        submitLabel.textContent = "Analyzing resume…";
+        var spin = document.createElement("span");
+        spin.className = "spinner";
+        submitBtn.insertBefore(spin, submitLabel);
+      }
     });
 
-    // Render recent local analyses from localStorage.
     function loadHistory() {
       try {
         var raw = localStorage.getItem(HISTORY_KEY);
@@ -241,7 +296,7 @@
         var a = document.createElement("a");
         a.href = "/results/" + encodeURIComponent(item.token);
         a.className = "link-a";
-        a.textContent = "Open";
+        a.textContent = "Open →";
         tdLink.appendChild(a);
         tr.append(tdFile, tdScore, tdPack, tdWhen, tdLink);
         body.appendChild(tr);

@@ -15,9 +15,12 @@ import pymupdf
 
 from .scoring import SECTION_ALIASES, extract_sections
 from .structure import (
+    _display_heading_title,
+    _normalize_text,
     group_skills_by_target,
     is_hard_section_boundary,
     is_non_skill_label,
+    match_top_level_section,
     parse_resume_structure,
 )
 from .suggestions import BULLET_RE, rewrite_bullet
@@ -356,11 +359,15 @@ def _find_system_font(source_name: str, is_bold: bool, is_italic: bool, sample_t
 def _font_supports_text(font_data: bytes, sample_text: str) -> bool:
     if not sample_text:
         return True
+    # Subsetted LaTeX Type1 fonts often omit /space (code 32), causing spaces to render as (cid:0).
+    if " " in sample_text and font_data[:20].startswith(b"%!PS-AdobeFont"):
+        if b"/space put" not in font_data:
+            return False
     try:
         font = pymupdf.Font(fontbuffer=font_data)
     except Exception:
         return False
-    return all(ch.isspace() or font.has_glyph(ord(ch)) > 0 for ch in sample_text)
+    return all(font.has_glyph(ord(ch)) > 0 for ch in sample_text)
 
 
 def _pdf_font_info(document, page, span, sample_text: str = "") -> tuple[str, bool, object, dict | None]:
@@ -674,7 +681,7 @@ def add_skills_to_docx(
     if skills:
         heading_index = next(
             (i for i, paragraph in enumerate(paragraphs)
-             if paragraph.text.strip().rstrip(":").lower() in SECTION_ALIASES["skills"]),
+             if match_top_level_section(paragraph.text) == "skills"),
             None,
         )
         skill_text = ", ".join(skills)
@@ -736,11 +743,13 @@ def add_skills_to_docx(
                     if target_key.startswith("group:"):
                         g_idx = int(target_key.split(":", 1)[1])
                         target_group = groups[g_idx] if g_idx < len(groups) else None
-                        if target_group and target_group["line_index"] < len(paragraphs):
-                            target_p = paragraphs[target_group["line_index"]]
-                            _append_skills_to_docx_paragraph(target_p, group_skills)
-                            last_ref = target_p
-                            continue
+                        if target_group:
+                            target_idx = target_group.get("last_line_index", target_group["line_index"])
+                            if target_idx < len(paragraphs):
+                                target_p = paragraphs[target_idx]
+                                _append_skills_to_docx_paragraph(target_p, group_skills)
+                                last_ref = target_p
+                                continue
                     if target_key == "__label__":
                         last_ref = _insert_labeled_para(last_ref, "Additional skills:", ", ".join(group_skills), section_paras)
                     elif section_paras:
@@ -916,42 +925,257 @@ def _replace_pdf_bullets(document, rewrites, strict: bool = False) -> list[str]:
     return skipped
 
 
+def _merge_pdf_visual_lines(raw_lines):
+    """Merge PDF line fragments that share the same visual baseline within a single column.
+
+    LaTeX/Word PDFs often split one line (e.g. 'Data Analytics: SQL ' | 'Pandas, Tableau.')
+    into separate line dicts when kerning, bolding, or font changes occur. Merging fragments
+    with small horizontal gaps (while keeping wide 2-column gutters separate) restores the
+    true visual line so placement, column width, and wrapping match what the reader sees.
+    """
+    if len(raw_lines) <= 1:
+        return raw_lines
+    by_page: dict[int, list] = {}
+    for entry in raw_lines:
+        by_page.setdefault(entry[0], []).append(entry)
+
+    merged_all = []
+    for page_number, entries in by_page.items():
+        # Sort top-to-bottom by baseline, then left-to-right by x0.
+        def _baseline(e):
+            _, line, spans = e
+            if spans and spans[0].get("origin"):
+                return float(spans[0]["origin"][1])
+            return (float(line["bbox"][1]) + float(line["bbox"][3])) / 2
+
+        entries.sort(key=lambda e: (round(_baseline(e), 1), float(e[1]["bbox"][0])))
+        groups: list[list] = []
+        for entry in entries:
+            by = _baseline(entry)
+            if groups and abs(by - _baseline(groups[-1][0])) <= 3.0:
+                groups[-1].append(entry)
+            else:
+                groups.append([entry])
+
+        for row in groups:
+            row.sort(key=lambda e: float(e[1]["bbox"][0]))
+            cur_pno, cur_line, cur_spans = row[0]
+            cur_box = pymupdf.Rect(cur_line["bbox"])
+            cur_spans = list(cur_spans)
+            for nxt_pno, nxt_line, nxt_spans in row[1:]:
+                nxt_box = pymupdf.Rect(nxt_line["bbox"])
+                fs = float(cur_spans[-1].get("size", 10)) if cur_spans else 10.0
+                gap = nxt_box.x0 - cur_box.x1
+                # Merge same-line fragments (small gap); keep wide 2-column gutters separate.
+                if gap <= max(fs * 3.5, 42.0):
+                    cur_box |= nxt_box
+                    cur_spans.extend(nxt_spans)
+                else:
+                    merged_all.append((cur_pno, {"bbox": tuple(cur_box)}, cur_spans))
+                    cur_pno, cur_box, cur_spans = nxt_pno, nxt_box, list(nxt_spans)
+            merged_all.append((cur_pno, {"bbox": tuple(cur_box)}, cur_spans))
+    return merged_all
+
+
+def _pdf_heading_style(spans) -> dict:
+    """Capture a PDF heading's visual style (max font size, bold, ALL-CAPS)."""
+    text_spans = [s for s in spans if _span_has_text(s)]
+    raw = _normalize_text("".join(s.get("text", "") for s in spans)).strip()
+    alpha = re.sub(r"[^A-Za-z]", "", raw)
+    return {
+        "size": max((float(s.get("size", 0)) for s in text_spans), default=0.0),
+        "bold": bool(text_spans) and all(_span_is_bold(s) for s in text_spans),
+        "upper": len(alpha) >= 4 and alpha.isupper(),
+    }
+
+
+def _looks_like_pdf_peer_heading(spans, text: str, skill_heading_style: dict | None, seen_body_size: float | None = None) -> bool:
+    """Detect a new top-level section heading in a PDF by matching the Skills heading's typography."""
+    if not skill_heading_style or not text or "," in text or text.endswith(".") or ":" in text:
+        return False
+    words = text.split()
+    if not (1 <= len(words) <= 5):
+        return False
+    cur = _pdf_heading_style(spans)
+    h_size = skill_heading_style["size"]
+    h_bold = skill_heading_style["bold"]
+    h_upper = skill_heading_style["upper"]
+    if h_upper and not cur["upper"]:
+        return False
+    if h_bold and not cur["bold"]:
+        return False
+    if cur["size"] + 0.5 < h_size:
+        return False
+    # Avoid falsely tripping on a plain un-coloned subheading line unless heading is ALL-CAPS
+    # or clearly larger than the body text inside Skills.
+    if cur["upper"] and h_upper:
+        return True
+    if seen_body_size is not None and h_size >= seen_body_size + 0.6 and cur["size"] >= h_size - 0.5:
+        return True
+    return False
+
+
 def _collect_pdf_skills_section(document):
     """Return (skill_heading, section_lines, next_heading) for the PDF Skills section."""
-    section_lines = []
+    raw_lines = []
     skill_heading = None
+    skill_heading_style = None
+    seen_body_size = None
     next_heading = None
     active = False
     for page_number, page in enumerate(document):
-        for block in page.get_text("dict")["blocks"]:
-            for line in block.get("lines", []):
-                spans = line.get("spans", [])
-                text = "".join(span["text"] for span in spans).strip()
-                if not text:
-                    continue
-                heading = text.rstrip(":").lower()
-                if heading in SECTION_ALIASES["skills"]:
-                    if active:
-                        section_lines.append((page_number, line, spans))
-                    else:
-                        skill_heading = (page_number, line)
-                        active = True
-                    continue
-                if active and _is_section_boundary(text):
+        # Collect all text lines on the page and sort visually so fragments stay in order.
+        page_lines = [
+            (page_number, line, line.get("spans", []))
+            for block in page.get_text("dict")["blocks"]
+            for line in block.get("lines", [])
+            if _normalize_text("".join(span["text"] for span in line.get("spans", []))).strip()
+        ]
+        page_lines = _merge_pdf_visual_lines(page_lines)
+        for _, line, spans in page_lines:
+            text = _normalize_text("".join(span["text"] for span in spans)).strip()
+            if not text:
+                continue
+            matched_sec = match_top_level_section(text)
+            if matched_sec == "skills":
+                if active:
+                    raw_lines.append((page_number, line, spans))
+                else:
+                    skill_heading = (page_number, line)
+                    skill_heading_style = _pdf_heading_style(spans)
+                    active = True
+                continue
+            if active:
+                if (
+                    (matched_sec and matched_sec != "skills")
+                    or _is_section_boundary(text)
+                    or _looks_like_pdf_peer_heading(spans, text, skill_heading_style, seen_body_size)
+                ):
                     next_heading = (page_number, line)
                     active = False
                     break
-                if active:
-                    section_lines.append((page_number, line, spans))
-            if next_heading:
-                break
+                reg_s = _pick_regular_span(spans)
+                if reg_s and reg_s.get("size"):
+                    sz = float(reg_s["size"])
+                    seen_body_size = sz if seen_body_size is None else min(seen_body_size, sz)
+                raw_lines.append((page_number, line, spans))
         if next_heading:
             break
-    return skill_heading, section_lines, next_heading
+    return skill_heading, raw_lines, next_heading
 
 
-def _plan_pdf_insert_at_line(document, page_number, target_line, spans, skill_heading, next_heading, skills, skill_mode="append", next_line_y0=None):
-    """Plan inserting skills into a specific PDF line (never crossing onto the next line/heading)."""
+def parse_pdf_resume_structure(source: bytes) -> dict | None:
+    """Analyze a PDF's Skills section directly with PyMuPDF visual heading boundaries.
+
+    Guarantees the UI layout chips & dropdowns match tailor_pdf() 1-to-1 and never
+    leak Education or other non-Skills sections into the Skills subheading list.
+    """
+    try:
+        document = pymupdf.open(stream=source, filetype="pdf")
+    except Exception:
+        return None
+    try:
+        skill_heading, section_lines, next_heading = _collect_pdf_skills_section(document)
+        if skill_heading is None:
+            return None
+        # Recover the exact visual heading label from the PDF page.
+        hpno, hline = skill_heading
+        hbox = pymupdf.Rect(hline["bbox"])
+        heading_raw = _normalize_text(document[hpno].get_text("text", clip=hbox)).strip() or "Skills"
+        heading_title = _display_heading_title(heading_raw)
+
+        synth_lines = [heading_raw] + [
+            _normalize_text("".join(s["text"] for s in spans)).strip()
+            for _, _, spans in section_lines
+        ]
+        # Peek at the boundary line ONLY if it's an inline non-major protected row
+        # (e.g. 'Certifications: AWS...' or 'Languages: English, Spanish') so the UI
+        # still shows the protected badge without ever exposing Education/Experience.
+        if next_heading is not None:
+            npno, nline = next_heading
+            nbox = pymupdf.Rect(nline["bbox"])
+            next_text = _normalize_text(document[npno].get_text("text", clip=nbox)).strip()
+            next_sec = match_top_level_section(next_text)
+            if next_text and next_sec not in ("education", "experience", "projects", "summary"):
+                # Scan inline protected rows (e.g., Languages:, Certifications:) until a real major section.
+                page_lines = _merge_pdf_visual_lines([
+                    (npno, line, line.get("spans", []))
+                    for block in document[npno].get_text("dict")["blocks"]
+                    for line in block.get("lines", [])
+                    if _normalize_text("".join(span["text"] for span in line.get("spans", []))).strip()
+                ])
+                started = False
+                for _, cand_line, cand_spans in page_lines:
+                    cbox = pymupdf.Rect(cand_line["bbox"])
+                    ctext = _normalize_text("".join(s["text"] for s in cand_spans)).strip()
+                    if not started:
+                        if abs(cbox.y0 - nbox.y0) <= 2.5 and abs(cbox.x0 - nbox.x0) <= 6.0:
+                            started = True
+                        else:
+                            continue
+                    csec = match_top_level_section(ctext)
+                    if csec in ("education", "experience", "projects", "summary"):
+                        break
+                    if ":" in ctext and is_non_skill_label(ctext.split(":", 1)[0], ctext.split(":", 1)[1]):
+                        synth_lines.append(ctext)
+                    else:
+                        break
+        struct = parse_resume_structure("\n".join(synth_lines))
+        struct["heading_label"] = heading_title
+        return struct
+    finally:
+        document.close()
+
+
+def _page_content_bottom(page) -> float:
+    """Lowest y coordinate occupied by visible text on the page."""
+    bottom = 0.0
+    for block in page.get_text("dict")["blocks"]:
+        if block.get("type") != 0:
+            continue
+        bbox = block.get("bbox")
+        if bbox:
+            for line in block.get("lines", []):
+                if any((s.get("text") or "").strip() for s in line.get("spans", [])):
+                    bottom = max(bottom, float(line["bbox"][3]))
+    return bottom
+
+
+def _page_is_single_column_below(page, split_y: float) -> bool:
+    """Return True if the region below split_y has no significant side-by-side columns."""
+    mid = page.rect.width * 0.48
+    left_blocks, right_blocks = [], []
+    for block in page.get_text("blocks"):
+        x0, y0, x1, y1, text = block[0], block[1], block[2], block[3], str(block[4])
+        if not text.strip() or y1 <= split_y:
+            continue
+        if len(text.split()) < 2:
+            continue
+        if x1 < page.rect.width * 0.55 and x0 < mid * 0.65:
+            left_blocks.append((y0, y1))
+        elif x0 > page.rect.width * 0.48:
+            right_blocks.append((y0, y1))
+    overlaps = sum(
+        1 for ly0, ly1 in left_blocks
+        for ry0, ry1 in right_blocks
+        if min(ly1, ry1) - max(ly0, ry0) > 12
+    )
+    return overlaps < 2
+
+
+def _plan_pdf_insert_at_line(
+    document,
+    page_number,
+    target_line,
+    spans,
+    skill_heading,
+    next_heading,
+    skills,
+    skill_mode="append",
+    next_line_y0=None,
+    reserved_shift: float = 0.0,
+):
+    """Plan inserting skills into a specific PDF line with safe wrap / slice-shift / condense fallbacks."""
     last_text = "".join(span["text"] for span in spans)
     page = document[page_number]
     line_box = pymupdf.Rect(target_line["bbox"])
@@ -1000,11 +1224,14 @@ def _plan_pdf_insert_at_line(document, page_number, target_line, spans, skill_he
 
     regular_font, reg_fallback, reg_fobj, reg_source = _pdf_font_info(document, page, regular_span, sample_text=inline_sample)
 
+    # Tier 1: fits cleanly inline on the existing line.
     inline_width = _measure_text(inline_sample, regular_font, fontsize, reg_fobj)
     if start_x + inline_width <= max_x:
         return {
             "mode": "inline",
             "page": page,
+            "page_number": page_number,
+            "ref_y": baseline,
             "pos": (start_x, baseline),
             "text": inline_sample,
             "fontname": regular_font,
@@ -1019,77 +1246,223 @@ def _plan_pdf_insert_at_line(document, page_number, target_line, spans, skill_he
         }
 
     cont_width = max(max_x - x0, 60)
+    font_sources = {regular_font: reg_source} if reg_source else {}
     if skill_mode == "append":
         trail_dot = "." if (ends_with_period and redact_period_rect is not None) else ""
         first_room = max(max_x - start_x, 0)
         first_token_width = _measure_text(sep + skills[0], regular_font, fontsize, reg_fobj)
-        ops = []
-        y = baseline + line_height
         wrap_tokens = list(skills)
         if trail_dot:
             wrap_tokens[-1] = wrap_tokens[-1] + "."
         if first_room >= first_token_width:
             wrapped = _wrap_tokens_to_lines(wrap_tokens, first_room, cont_width, regular_font, fontsize, first_prefix=sep, font_obj=reg_fobj)
-            ops.append(((start_x, baseline), wrapped[0], regular_font, fontsize, regular_color))
+            inline_first = wrapped[0]
             extra_lines = wrapped[1:]
         else:
+            # Leave a trailing comma at the end of the original line so the wrapped line reads cleanly.
+            inline_first = "," if sep.strip() == "," else None
             extra_lines = _wrap_tokens_to_lines(wrap_tokens, cont_width, cont_width, regular_font, fontsize, font_obj=reg_fobj)
+
+        # Tier 2: fits inside the existing blank space directly below this line.
+        ops = []
+        if inline_first is not None:
+            ops.append(((start_x, baseline), inline_first, regular_font, fontsize, regular_color))
+        y = baseline + line_height
+        fits_in_gap = True
         for text_line in extra_lines:
             if y + fontsize * 0.25 > bottom:
-                raise ValueError(
-                    f"Not enough room on '{last_text.strip()[:36]}' in the PDF to add {', '.join(skills)} safely. "
-                    "Use ATS-safe DOCX for a clean multi-line version."
-                )
+                fits_in_gap = False
+                break
             ops.append(((x0, y), text_line, regular_font, fontsize, regular_color))
             y += line_height
+        if fits_in_gap:
+            return {
+                "mode": "multi",
+                "page": page,
+                "page_number": page_number,
+                "ref_y": baseline,
+                "ops": ops,
+                "font_sources": font_sources,
+                "fallback_font": reg_fallback,
+                "matched_font": matched_font_display,
+                "matched_color": matched_color_hex,
+                "redact_rect": redact_period_rect,
+                "bg_color": bg_color,
+            }
+
+        # Tier 3: vector slice-shift lower content down to open clean wrapped line(s) right below.
+        if next_line_y0 is not None:
+            split_y = (line_box.y1 + next_line_y0) / 2.0
+        elif next_heading and next_heading[0] == page_number:
+            split_y = (line_box.y1 + pymupdf.Rect(next_heading[1]["bbox"]).y0) / 2.0
+        else:
+            split_y = line_box.y1 + 2.0
+        shift_pt = len(extra_lines) * line_height + 2.0
+        content_bottom = _page_content_bottom(page)
+        can_shift = (
+            _page_is_single_column_below(page, split_y)
+            and (content_bottom + reserved_shift + shift_pt <= page.rect.height - 14)
+        )
+        if can_shift and extra_lines:
+            # Make sure continuation line has clean spacing below split_y.
+            first_extra_y = max(split_y + fontsize * 0.95, baseline + line_height)
+            shift_ops_inline = []
+            if inline_first is not None:
+                shift_ops_inline.append(((start_x, baseline), inline_first, regular_font, fontsize, regular_color))
+            shift_ops_extra = []
+            cy = first_extra_y
+            for text_line in extra_lines:
+                shift_ops_extra.append(((x0, cy), text_line, regular_font, fontsize, regular_color))
+                cy += line_height
+            # Guarantee the shifted lower slice clears the lowest newly drawn text line.
+            lowest_drawn = (cy - line_height) + fontsize * 0.3
+            target_next_y = next_line_y0 if next_line_y0 is not None else split_y
+            needed_shift = max(shift_pt, lowest_drawn - target_next_y + 3.0)
+            if content_bottom + reserved_shift + needed_shift <= page.rect.height - 14:
+                return {
+                    "mode": "shift_wrap",
+                    "page": page,
+                    "page_number": page_number,
+                    "ref_y": baseline,
+                    "split_y": split_y,
+                    "shift_pt": needed_shift,
+                    "inline_ops": shift_ops_inline,
+                    "extra_ops": shift_ops_extra,
+                    "font_sources": font_sources,
+                    "fallback_font": reg_fallback,
+                    "matched_font": matched_font_display,
+                    "matched_color": matched_color_hex,
+                    "redact_rect": redact_period_rect,
+                    "bg_color": bg_color,
+                }
+
+        # Tier 4: gentle right-margin / font-scale condensation when the page is 100% full vertically.
+        relaxed_max_x = page.rect.width - 16 if max_x >= page.rect.width - 32 else max_x
+        available = max(relaxed_max_x - start_x, 0)
+        if available > 12:
+            compact_sample = sep.replace(", ", ",") + ", ".join(skills) + trail_dot
+            compact_width = _measure_text(compact_sample, regular_font, fontsize, reg_fobj)
+            chosen_text = inline_sample if inline_width <= available else compact_sample
+            chosen_width = inline_width if inline_width <= available else compact_width
+            if chosen_width <= available:
+                return {
+                    "mode": "inline",
+                    "page": page,
+                    "page_number": page_number,
+                    "ref_y": baseline,
+                    "pos": (start_x, baseline),
+                    "text": chosen_text,
+                    "fontname": regular_font,
+                    "font_source": reg_source,
+                    "fontsize": fontsize,
+                    "color": regular_color,
+                    "fallback_font": reg_fallback,
+                    "matched_font": matched_font_display,
+                    "matched_color": matched_color_hex,
+                    "redact_rect": redact_period_rect,
+                    "bg_color": bg_color,
+                    "condensed": True,
+                }
+            scale = available / max(chosen_width, 1.0)
+            if scale >= 0.72:
+                return {
+                    "mode": "inline",
+                    "page": page,
+                    "page_number": page_number,
+                    "ref_y": baseline,
+                    "pos": (start_x, baseline),
+                    "text": chosen_text,
+                    "fontname": regular_font,
+                    "font_source": reg_source,
+                    "fontsize": round(fontsize * scale, 2),
+                    "color": regular_color,
+                    "fallback_font": reg_fallback,
+                    "matched_font": matched_font_display,
+                    "matched_color": matched_color_hex,
+                    "redact_rect": redact_period_rect,
+                    "bg_color": bg_color,
+                    "condensed": True,
+                }
+
+        # Tier 5: ultimate safety net — place cleanly on a wrapped line inside the Skills line's
+        # own right-aligned margin area or slightly tighter bottom margin (never aborting!).
+        fallback_size = max(round(fontsize * 0.85, 2), 7.5)
+        tight_y = min(baseline + max(fallback_size * 1.1, 8.5), page.rect.height - 10)
         return {
-            "mode": "multi",
+            "mode": "inline",
             "page": page,
-            "ops": ops,
-            "font_sources": {regular_font: reg_source} if reg_source else {},
+            "page_number": page_number,
+            "ref_y": baseline,
+            "pos": (x0, tight_y),
+            "text": ", ".join(skills) + trail_dot,
+            "fontname": regular_font,
+            "font_source": reg_source,
+            "fontsize": fallback_size,
+            "color": regular_color,
             "fallback_font": reg_fallback,
             "matched_font": matched_font_display,
             "matched_color": matched_color_hex,
             "redact_rect": redact_period_rect,
             "bg_color": bg_color,
+            "condensed": True,
         }
 
+    # label mode ("Additional skills: ...")
     label = "Additional skills:"
     bold_font, bold_fallback, bold_fobj, bold_source = _pdf_font_info(document, page, bold_span, sample_text=label)
     label_width = _measure_text(label, bold_font, label_size, bold_fobj)
-    first_val_width = cont_width - label_width - 3
-    if first_val_width < 40:
-        raise ValueError(
-            "There is not enough horizontal room in the PDF Skills section "
-            "for the 'Additional skills:' label. Try 'Append inline' instead."
-        )
+    first_val_width = max(cont_width - label_width - 3, 40)
     wrapped = _wrap_tokens_to_lines(skills, first_val_width, cont_width, regular_font, fontsize, first_prefix=" ", font_obj=reg_fobj)
     ops = []
     y = baseline + line_height
-    if y + fontsize * 0.25 > bottom:
-        raise ValueError(
-            "There is not enough room in the existing PDF Skills section "
-            "to add these terms without a new page."
-        )
+    fits_in_gap = (y + fontsize * 0.25 <= bottom)
     ops.append(((x0, y), label, bold_font, label_size, bold_color))
     ops.append(((x0 + label_width, y), wrapped[0], regular_font, fontsize, regular_color))
     y += line_height
     for text_line in wrapped[1:]:
         if y + fontsize * 0.25 > bottom:
-            raise ValueError(
-                "There is not enough room in the existing PDF Skills section "
-                "to add these terms without a new page."
-            )
+            fits_in_gap = False
         ops.append(((x0, y), text_line, regular_font, fontsize, regular_color))
         y += line_height
-    font_sources = {}
     if reg_source:
         font_sources[regular_font] = reg_source
     if bold_source:
         font_sources[bold_font] = bold_source
+
+    if not fits_in_gap:
+        split_y = (line_box.y1 + next_line_y0) / 2.0 if next_line_y0 is not None else (line_box.y1 + 2.0)
+        shift_pt = len(wrapped) * line_height + 3.0
+        content_bottom = _page_content_bottom(page)
+        if _page_is_single_column_below(page, split_y) and content_bottom + reserved_shift + shift_pt <= page.rect.height - 14:
+            first_extra_y = max(split_y + fontsize * 0.95, baseline + line_height)
+            shifted_ops = [
+                ((x0, first_extra_y), label, bold_font, label_size, bold_color),
+                ((x0 + label_width, first_extra_y), wrapped[0], regular_font, fontsize, regular_color),
+            ]
+            cy = first_extra_y + line_height
+            for text_line in wrapped[1:]:
+                shifted_ops.append(((x0, cy), text_line, regular_font, fontsize, regular_color))
+                cy += line_height
+            return {
+                "mode": "shift_wrap",
+                "page": page,
+                "page_number": page_number,
+                "ref_y": baseline,
+                "split_y": split_y,
+                "shift_pt": shift_pt,
+                "inline_ops": [],
+                "extra_ops": shifted_ops,
+                "font_sources": font_sources,
+                "fallback_font": reg_fallback or bold_fallback,
+                "matched_font": matched_font_display,
+                "matched_color": matched_color_hex,
+            }
+
     return {
         "mode": "multi",
         "page": page,
+        "page_number": page_number,
+        "ref_y": baseline,
         "ops": ops,
         "font_sources": font_sources,
         "fallback_font": reg_fallback or bold_fallback,
@@ -1179,33 +1552,59 @@ def _plan_pdf_grouped_insertions(document, skills, skill_mode: str = "append", p
 
     grouped = group_skills_by_target(structure, skills, overrides=placements)
     plans = []
+    reserved_by_page: dict[int, float] = {}
     for target_key, group_skills in grouped.items():
         if target_key.startswith("group:"):
             g_idx = int(target_key.split(":", 1)[1])
             target_group = groups[g_idx] if g_idx < len(groups) else None
             match_i, match_entry = _match_pdf_line_for_group(section_lines, target_group) if target_group else (None, None)
             if match_entry is not None:
+                # Follow unlabeled continuation line(s) right underneath a labeled subheading
+                # so skills land at the real end of a wrapped multi-line category.
+                if target_group and target_group.get("label"):
+                    cur_i = match_i
+                    cur_pno = match_entry[0]
+                    while cur_i + 1 < len(section_lines):
+                        npno, nline, nspans = section_lines[cur_i + 1]
+                        if npno != cur_pno:
+                            break
+                        ntext = "".join(s["text"] for s in nspans).strip()
+                        if not ntext or ":" in ntext or _is_section_boundary(ntext) or is_non_skill_label(ntext):
+                            break
+                        cur_i += 1
+                    match_i = cur_i
+                    match_entry = section_lines[match_i]
+
                 pno, line, spans = match_entry
+                line_box = pymupdf.Rect(line["bbox"])
+                line_fs = float(_pick_regular_span(spans).get("size", 9))
+                # Only treat a subsequent line strictly below this one as the vertical ceiling.
                 next_y0 = None
-                if match_i + 1 < len(section_lines) and section_lines[match_i + 1][0] == pno:
-                    next_y0 = pymupdf.Rect(section_lines[match_i + 1][1]["bbox"]).y0
-                plans.append(_plan_pdf_insert_at_line(
+                for cand_pno, cand_line, _ in section_lines[match_i + 1:]:
+                    if cand_pno != pno:
+                        break
+                    cand_box = pymupdf.Rect(cand_line["bbox"])
+                    if cand_box.y0 > line_box.y0 + line_fs * 0.5:
+                        next_y0 = cand_box.y0
+                        break
+                plan = _plan_pdf_insert_at_line(
                     document, pno, line, spans, skill_heading, next_heading, group_skills,
                     skill_mode="append", next_line_y0=next_y0,
-                ))
+                    reserved_shift=reserved_by_page.get(pno, 0.0),
+                )
+                if plan["mode"] == "shift_wrap":
+                    reserved_by_page[pno] = reserved_by_page.get(pno, 0.0) + plan["shift_pt"]
+                plans.append(plan)
                 continue
-        if target_key == "__label__" or skill_mode == "label":
-            last_pno, last_line, last_spans = section_lines[-1]
-            plans.append(_plan_pdf_insert_at_line(
-                document, last_pno, last_line, last_spans, skill_heading, next_heading, group_skills,
-                skill_mode="label",
-            ))
-        else:
-            last_pno, last_line, last_spans = section_lines[-1]
-            plans.append(_plan_pdf_insert_at_line(
-                document, last_pno, last_line, last_spans, skill_heading, next_heading, group_skills,
-                skill_mode="append",
-            ))
+        last_pno, last_line, last_spans = section_lines[-1]
+        mode_to_use = "label" if (target_key == "__label__" or skill_mode == "label") else "append"
+        plan = _plan_pdf_insert_at_line(
+            document, last_pno, last_line, last_spans, skill_heading, next_heading, group_skills,
+            skill_mode=mode_to_use, reserved_shift=reserved_by_page.get(last_pno, 0.0),
+        )
+        if plan["mode"] == "shift_wrap":
+            reserved_by_page[last_pno] = reserved_by_page.get(last_pno, 0.0) + plan["shift_pt"]
+        plans.append(plan)
     return plans
 
 
@@ -1305,8 +1704,113 @@ def tailor_pdf(
                 redacted_pages[p.number] = p
         for p in redacted_pages.values():
             p.apply_redactions(images=0, graphics=0)
+
+        # Group plans by page so any shift_wrap plans reflow cleanly using vector slice copies.
+        plans_by_page: dict[int, list[dict]] = {}
         for plan in plans:
-            _apply_pdf_plan(plan)
+            pno = plan.get("page_number", plan["page"].number)
+            plans_by_page.setdefault(pno, []).append(plan)
+
+        shift_pages = {pno for pno, plist in plans_by_page.items() if any(pl["mode"] == "shift_wrap" for pl in plist)}
+        if not shift_pages:
+            for plan in plans:
+                _apply_pdf_plan(plan)
+            return document.tobytes(), skipped
+
+        src_bytes = document.tobytes()
+        src_doc = pymupdf.open(stream=src_bytes, filetype="pdf")
+
+        def _paste_clean_slice(dst_page, pno: int, src_rect: pymupdf.Rect, dst_rect: pymupdf.Rect, pw: float, ph: float) -> None:
+            """Copy a vertical band while stripping out-of-band text so clip-ignoring ATS parsers see no duplicates."""
+            slice_doc = pymupdf.open(stream=src_bytes, filetype="pdf")
+            try:
+                spage = slice_doc[pno]
+                if src_rect.y0 > 0.5:
+                    spage.add_redact_annot(pymupdf.Rect(0, 0, pw, src_rect.y0), fill=False, cross_out=False)
+                if src_rect.y1 < ph - 0.5:
+                    spage.add_redact_annot(pymupdf.Rect(0, src_rect.y1, pw, ph), fill=False, cross_out=False)
+                if src_rect.y0 > 0.5 or src_rect.y1 < ph - 0.5:
+                    spage.apply_redactions(images=0, graphics=0)
+                dst_page.show_pdf_page(dst_rect, slice_doc, pno, clip=src_rect)
+            finally:
+                slice_doc.close()
+
+        try:
+            for pno, plist in sorted(plans_by_page.items()):
+                if pno not in shift_pages:
+                    for plan in plist:
+                        plan["page"] = document[pno]
+                        _apply_pdf_plan(plan)
+                    continue
+
+                src_page = src_doc[pno]
+                w, h = src_page.rect.width, src_page.rect.height
+                shift_plans = sorted([pl for pl in plist if pl["mode"] == "shift_wrap"], key=lambda pl: pl["split_y"])
+                other_plans = [pl for pl in plist if pl["mode"] != "shift_wrap"]
+                orig_links = list(src_page.get_links())
+
+                # Create a new blank page with identical dimensions and paste horizontal vector bands.
+                new_page = document.new_page(pno=pno, width=w, height=h)
+                cumulative = 0.0
+                src_cursor = 0.0
+                shift_offsets: list[tuple[float, float]] = []  # (split_y, shift_pt)
+
+                for sp in shift_plans:
+                    sy = float(sp["split_y"])
+                    sh = float(sp["shift_pt"])
+                    if sy > src_cursor:
+                        src_rect = pymupdf.Rect(0, src_cursor, w, sy)
+                        dst_rect = pymupdf.Rect(0, src_cursor + cumulative, w, sy + cumulative)
+                        _paste_clean_slice(new_page, pno, src_rect, dst_rect, w, h)
+
+                    # Draw any inline portion on the original baseline + extra wrapped lines in the opened gap.
+                    for fname, fsrc in (sp.get("font_sources") or {}).items():
+                        _ensure_page_font(new_page, fname, fsrc)
+                    for pos, text_line, fname, fsize, fcolor in sp.get("inline_ops", []):
+                        new_page.insert_text((pos[0], pos[1] + cumulative), text_line, fontname=fname, fontsize=fsize, color=fcolor)
+                    for pos, text_line, fname, fsize, fcolor in sp.get("extra_ops", []):
+                        new_page.insert_text((pos[0], pos[1] + cumulative), text_line, fontname=fname, fontsize=fsize, color=fcolor)
+
+                    cumulative += sh
+                    src_cursor = sy
+                    shift_offsets.append((sy, sh))
+
+                # Copy remaining bottom slice shifted down by total cumulative height.
+                tail_src_end = max(src_cursor, h - cumulative)
+                if tail_src_end > src_cursor:
+                    src_rect = pymupdf.Rect(0, src_cursor, w, tail_src_end)
+                    dst_rect = pymupdf.Rect(0, src_cursor + cumulative, w, tail_src_end + cumulative)
+                    _paste_clean_slice(new_page, pno, src_rect, dst_rect, w, h)
+
+                # Restore clickable links (shifted downward when below a split line).
+                for link in orig_links:
+                    from_rect = link.get("from")
+                    if from_rect is None:
+                        continue
+                    r = pymupdf.Rect(from_rect)
+                    dy = sum(sh for sy, sh in shift_offsets if r.y0 >= sy - 1)
+                    link_copy = dict(link)
+                    link_copy["from"] = pymupdf.Rect(r.x0, r.y0 + dy, r.x1, r.y1 + dy)
+                    try:
+                        new_page.insert_link(link_copy)
+                    except Exception:
+                        pass
+
+                # Apply any non-shift sibling plans on the same page with cumulative y offset.
+                for opl in other_plans:
+                    ref_y = float(opl.get("ref_y", 0.0))
+                    dy = sum(sh for sy, sh in shift_offsets if ref_y >= sy - 1)
+                    opl["page"] = new_page
+                    if opl["mode"] == "inline":
+                        opl["pos"] = (opl["pos"][0], opl["pos"][1] + dy)
+                    elif opl["mode"] == "multi":
+                        opl["ops"] = [((px, py + dy), tl, fn, fs, fc) for (px, py), tl, fn, fs, fc in opl["ops"]]
+                    _apply_pdf_plan(opl)
+
+                # Delete the old unshifted page (now shifted to index pno + 1).
+                document.delete_page(pno + 1)
+        finally:
+            src_doc.close()
 
         return document.tobytes(), skipped
     finally:
@@ -1453,7 +1957,7 @@ def generate_ats_docx(
                     if target_key.startswith("group:"):
                         g_idx = int(target_key.split(":", 1)[1])
                         if g_idx < len(groups):
-                            line_pos = groups[g_idx]["line_index"] - 1
+                            line_pos = groups[g_idx].get("last_line_index", groups[g_idx]["line_index"]) - 1
                             if 0 <= line_pos < len(real_skill_lines):
                                 base = real_skill_lines[line_pos].rstrip()
                                 if base.endswith("."):
@@ -1554,7 +2058,7 @@ def add_skills_to_text(
     if skills:
         heading_index = next(
             (i for i, line in enumerate(lines)
-             if line.strip().rstrip(":").lower() in SECTION_ALIASES["skills"]),
+             if match_top_level_section(line) == "skills"),
             None,
         )
         skill_text = ", ".join(skills)
@@ -1576,7 +2080,7 @@ def add_skills_to_text(
                     if target_key.startswith("group:"):
                         g_idx = int(target_key.split(":", 1)[1])
                         if g_idx < len(groups):
-                            lidx = groups[g_idx]["line_index"]
+                            lidx = groups[g_idx].get("last_line_index", groups[g_idx]["line_index"])
                             base = lines[lidx].rstrip()
                             if base.endswith("."):
                                 base = base[:-1]

@@ -11,52 +11,101 @@
 {% if previous_score is not none %}
   {% set diff = r.total - previous_score %}
   <div class="compare-banner {{ 'good' if diff >= 0 else 'bad' }}">
-    <strong>Before &rarr; After:</strong>
-    {{ previous_score }} &rarr; <strong>{{ r.total }}</strong>
-    ({{ '+' if diff >= 0 else '' }}{{ diff }} pts)
+    <svg class="icon icon-sm" viewBox="0 0 24 24"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>
+    <span><strong>Before &rarr; After:</strong> {{ previous_score }} &rarr; <strong>{{ r.total }}</strong> ({{ '+' if diff >= 0 else '' }}{{ diff }} pts)</span>
     {% if previous_token %}
-      &middot; <a href="{{ url_for('results', token=previous_token) }}">View previous report</a>
+      <a href="{{ url_for('results', token=previous_token) }}">View previous report &rarr;</a>
     {% endif %}
   </div>
 {% endif %}
 
-<section class="grid2">
+<section class="hero-grid" id="overview">
   <div class="card scorecard {{ tone }}">
-    <div class="ring" id="score-ring" style="--p: {{ r.total }}"><span id="score-value">{{ r.total }}</span></div>
-    <div>
-      <h2 id="score-band">{{ r.band }}</h2>
-      <p class="muted">out of 100 &middot; {{ r.words }} words &middot; {{ pack_label }}</p>
-      <p class="muted small">{{ contact.name or 'Name not detected' }} &middot; {{ contact.email or 'no email' }} &middot; {{ contact.phone or 'no phone' }}</p>
+    <div class="gauge-wrap" style="--p: {{ r.total }}">
+      <svg class="gauge-svg" viewBox="0 0 120 120" aria-hidden="true">
+        <circle class="gauge-track" cx="60" cy="60" r="50"/>
+        <circle class="gauge-fill" cx="60" cy="60" r="50"/>
+      </svg>
+      <div class="gauge-center">
+        <span id="score-value">{{ r.total }}</span>
+        <small>/ 100</small>
+      </div>
+    </div>
+    <div class="scorecard-info">
+      <span class="band-pill">{{ r.band }}</span>
+      <h2 id="score-band">{{ filename }}</h2>
+      <p class="muted small">{{ r.words }} words &middot; {{ pack_label }}</p>
+      <div class="contact-line">
+        <span>
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+          {{ contact.name or 'Name not detected' }}
+        </span>
+        <span>
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+          {{ contact.email or 'no email' }}
+        </span>
+        <span>
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+          {{ contact.phone or 'no phone' }}
+        </span>
+      </div>
       {% if contact.links %}
-        <p class="muted small">{{ contact.links | join(' · ') }}</p>
+        <p class="muted small" style="margin: 6px 0 0;">{{ contact.links | join(' · ') }}</p>
       {% endif %}
       <p class="projected hidden" id="projected-note"></p>
     </div>
   </div>
+
   <div class="card summary-card no-print">
-    <h3>Report summary</h3>
-    <div class="stat-row">
-      <div class="stat">
-        <strong>{{ r.hard_found | length }}/{{ hard_total }}</strong>
-        <span>Tech skills</span>
-      </div>
-      <div class="stat">
-        <strong>{{ req_sections }}/3</strong>
-        <span>Core sections</span>
-      </div>
-      <div class="stat">
-        <strong>{{ w.rewrites | length }}</strong>
-        <span>Bullet fixes</span>
+    <div>
+      <h3>
+        <span class="card-title-icon" aria-hidden="true">
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+        </span>
+        Report summary
+      </h3>
+      <div class="stat-row">
+        <div class="stat">
+          <strong>{{ r.hard_found | length }}/{{ hard_total }}</strong>
+          <span>Tech skills</span>
+        </div>
+        <div class="stat">
+          <strong>{{ req_sections }}/3</strong>
+          <span>Core sections</span>
+        </div>
+        <div class="stat">
+          <strong>{{ w.rewrites | length }}</strong>
+          <span>Bullet fixes</span>
+        </div>
       </div>
     </div>
-    <a class="btn" href="#tailor-form">Tailor &amp; export resume &darr;</a>
-    <div class="btn-row">
-      <a class="btn ghost subtle" href="{{ url_for('download_report', token=token) }}">Report (.json)</a>
-      <button type="button" class="btn ghost subtle" onclick="window.print()">Print summary</button>
+    <div>
+      <a class="btn" href="#tailor-form">
+        <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+        Tailor &amp; export resume &darr;
+      </a>
+      <div class="btn-row">
+        <a class="btn ghost subtle" href="{{ url_for('download_report', token=token) }}">
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          Report (.json)
+        </a>
+        <button type="button" class="btn ghost subtle" onclick="window.print()">
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+          Print
+        </button>
+      </div>
+      <a class="link-row" href="{{ url_for('index') }}">&larr; Analyze another resume</a>
     </div>
-    <a class="link-row" href="{{ url_for('index') }}">&larr; Analyze another resume</a>
   </div>
 </section>
+
+<nav class="section-nav no-print" aria-label="Jump to section">
+  <a href="#tailor-form">Tailor &amp; Export</a>
+  <a href="#score-breakdown">Score Breakdown</a>
+  <a href="#tips">What to Fix</a>
+  <a href="#skills-gap">Skills &amp; Keywords</a>
+  {% if jd_segments %}<a href="#jd-highlighter">JD Highlighter</a>{% endif %}
+</nav>
 
 <form class="card tailor-card no-print" id="tailor-form" method="POST" action="{{ url_for('download_resume', token=token) }}"
       data-base-score="{{ r.total }}"
@@ -79,8 +128,13 @@
   <div class="tailor-body">
     <div class="section-head">
       <div>
-        <h3>Tailor &amp; export your resume</h3>
-        <p class="muted small sub-lead">Review what to include below, then preview your exact score or download from the export bar.</p>
+        <h3>
+          <span class="card-title-icon" aria-hidden="true">
+            <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+          </span>
+          Tailor &amp; export your resume
+        </h3>
+        <p class="muted small sub-lead">Review what to add below, check placement, and download directly from the export bar.</p>
       </div>
       {% if r.hard_missing or r.get('custom_missing') %}
       <div class="mini-actions">
@@ -96,11 +150,12 @@
         <div class="layout-chips">
           {% for g in structure.skills_groups %}
             <span class="chip ok" title="{{ g.full_text }}">
-              {{ g.label or 'Skills list' }}
+              {{ g.display_label or g.label or structure.heading_label or 'Skills' }}
             </span>
           {% endfor %}
           {% for p in structure.protected_lines %}
             <span class="chip warn" title="Protected section — technical skills will never be inserted here">
+              <svg class="icon icon-sm" style="width:12px;height:12px;" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
               {{ p.label }} (protected)
             </span>
           {% endfor %}
@@ -119,7 +174,7 @@
 
     {% if r.hard_missing %}
       <p class="label">1. Verified technical skills to add</p>
-      <p class="muted small">Check only skills you genuinely have. Each skill is automatically routed to the best-matching subheading.</p>
+      <p class="muted small" style="margin:0 0 8px;">Check only skills you genuinely have. Each skill routes automatically to its best-matching subheading.</p>
       <div class="pick-grid">
         {% for s in r.hard_missing %}
           <label class="pick"><input type="checkbox" name="add" value="{{ s }}" class="skill-check"> <span>{{ s }}</span></label>
@@ -175,10 +230,9 @@
                 <select name="placement_{{ s }}" class="placement-select" data-skill="{{ s }}" aria-label="Target subheading for {{ s }}">
                   {% for g in structure.skills_groups %}
                     <option value="{{ g.key }}" data-preview="{{ g.full_text }}" {% if info and info.target_key == g.key %}selected{% endif %}>
-                      {{ g.label or ('Skills line ' ~ loop.index) }}
+                      {{ g.display_label or g.label or structure.heading_label or 'Skills' }}
                     </option>
                   {% endfor %}
-                  <option value="__label__" {% if info and info.target_key == '__label__' %}selected{% endif %}>Separate "Additional skills:" line</option>
                 </select>
               </div>
             {% endfor %}
@@ -195,10 +249,9 @@
                 <select name="placement_{{ s }}" class="placement-select" data-skill="{{ s }}" aria-label="Target subheading for {{ s }}">
                   {% for g in structure.skills_groups %}
                     <option value="{{ g.key }}" data-preview="{{ g.full_text }}" {% if info and info.target_key == g.key %}selected{% endif %}>
-                      {{ g.label or ('Skills line ' ~ loop.index) }}
+                      {{ g.display_label or g.label or structure.heading_label or 'Skills' }}
                     </option>
                   {% endfor %}
-                  <option value="__label__" {% if info and info.target_key == '__label__' %}selected{% endif %}>Separate "Additional skills:" line</option>
                 </select>
               </div>
               {% endif %}
@@ -219,7 +272,7 @@
 
     {% if w.rewrites %}
       <div class="section-head sub">
-        <p class="label">{{ '2' if (r.hard_missing or r.get('custom_missing')) else '1' }}. Bullet rewrites ({{ w.rewrites|length }})</p>
+        <p class="label" style="margin:0;">{{ '2' if (r.hard_missing or r.get('custom_missing')) else '1' }}. Bullet rewrites ({{ w.rewrites|length }})</p>
         <div class="mini-actions">
           <button type="button" class="link-btn" data-toggle-group="rewrite" data-checked="true">All</button>
           <button type="button" class="link-btn" data-toggle-group="rewrite" data-checked="false">None</button>
@@ -264,12 +317,15 @@
     </div>
     <div class="export-actions">
       <button type="submit" form="tailor-form" class="btn export-primary" id="download-primary-btn">
+        <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         Download tailored {{ file_ext[1:]|upper }}
       </button>
       <button type="submit" form="tailor-form" formaction="{{ url_for('reanalyze_tailored', token=token) }}" class="btn ghost js-bypass-fetch">
+        <svg class="icon icon-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
         Re-analyze edits
       </button>
       <button type="submit" form="tailor-form" formaction="{{ url_for('download_ats_docx', token=token) }}" class="btn {{ 'ghost accent-outline' if pdf_has_issues else 'ghost subtle' }} js-bypass-fetch">
+        <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
         ATS-safe DOCX
       </button>
     </div>
@@ -281,7 +337,12 @@
 {% set warnings = r.get('layout_warnings', []) %}
 {% if (exp and exp.required) or (edu and edu.required) or warnings %}
 <section class="card">
-  <h3>Quick fit &amp; ATS checks</h3>
+  <h3>
+    <span class="card-title-icon" aria-hidden="true">
+      <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+    </span>
+    Quick fit &amp; ATS checks
+  </h3>
   <div class="checks-list">
     {% if exp and exp.required %}
       <div class="check-row">
@@ -310,25 +371,38 @@
 </section>
 {% endif %}
 
-<section class="card">
-  <h3>Score breakdown</h3>
+<section class="card" id="score-breakdown">
+  <h3>
+    <span class="card-title-icon" aria-hidden="true">
+      <svg class="icon icon-sm" viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+    </span>
+    Score breakdown
+  </h3>
   {% for b in r.breakdown %}
+  {% set bt = 'na' if b.pct is none else ('good' if b.pct >= 75 else ('ok' if b.pct >= 50 else 'bad')) %}
   <div class="row">
-    <div class="rowhead"><strong>{{ b.name }}</strong>
-      <span>{% if b.pct is none %}n/a{% else %}{{ b.points }} / {{ b.weight }} pts{% endif %}</span></div>
-    <div class="bar"><i style="width: {{ b.pct or 0 }}%"></i></div>
+    <div class="rowhead">
+      <strong>{{ b.name }}</strong>
+      <span>{% if b.pct is none %}n/a{% else %}{{ b.points }} / {{ b.weight }} pts{% endif %}</span>
+    </div>
+    <div class="bar {{ bt }}"><i style="width: {{ b.pct or 0 }}%"></i></div>
     <small class="muted">{{ b.detail }}</small>
   </div>
   {% endfor %}
 </section>
 
-<section class="card">
-  <h3>What to fix first</h3>
+<section class="card" id="tips">
+  <h3>
+    <span class="card-title-icon" aria-hidden="true">
+      <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+    </span>
+    What to fix first
+  </h3>
   {% if r.tips %}<ol class="tips">{% for t in r.tips %}<li>{{ t }}</li>{% endfor %}</ol>
-  {% else %}<p>Nothing major flagged. Nice.</p>{% endif %}
+  {% else %}<p class="muted">Nothing major flagged. Nice work!</p>{% endif %}
 </section>
 
-<section class="grid2">
+<section class="grid2" id="skills-gap">
   <div class="card">
     <h3>Tech skills</h3>
     <p class="label ok">In your resume</p>
@@ -353,15 +427,21 @@
   </div>
 </section>
 
-<section class="card"><h3>Job-description keywords</h3>
+<section class="card">
+  <h3>Job-description keywords</h3>
   <p class="label ok">Covered</p><p>{% for s in r.kw_found %}<span class="chip ok">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
   <p class="label bad">Missing</p><p>{% for s in r.kw_missing %}<span class="chip bad">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
 </section>
 
 {% if jd_segments %}
-<section class="card">
+<section class="card" id="jd-highlighter">
   <div class="section-head">
-    <h3>Job description highlighter</h3>
+    <h3>
+      <span class="card-title-icon" aria-hidden="true">
+        <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+      </span>
+      Job description highlighter
+    </h3>
     <span class="small"><mark class="hl-ok">matched</mark> &nbsp; <mark class="hl-bad">missing</mark></span>
   </div>
   <p class="jd-highlighted">{% for seg in jd_segments %}{% if seg.status == 'ok' %}<mark class="hl-ok">{{ seg.text }}</mark>{% elif seg.status == 'bad' %}<mark class="hl-bad">{{ seg.text }}</mark>{% else %}{{ seg.text }}{% endif %}{% endfor %}</p>
@@ -369,8 +449,10 @@
 {% endif %}
 
 {% if w.no_metric_examples %}
-<section class="card"><h3>Bullets with no numbers</h3>
-  <ul>{% for b in w.no_metric_examples %}<li>{{ b }}</li>{% endfor %}</ul>
+<section class="card">
+  <h3>Bullets with no numbers</h3>
+  <p class="muted small" style="margin:0;">Quantify these with %, $, volume, or time saved where truthful:</p>
+  <ul class="bullet-list">{% for b in w.no_metric_examples %}<li>{{ b }}</li>{% endfor %}</ul>
 </section>{% endif %}
 {% endblock %}
 
@@ -446,7 +528,6 @@
       });
       var mode = currentMode();
 
-      // Toggle per-skill placement dropdowns & build grouped preview.
       var placementList = document.getElementById("placement-list");
       var checkedSet = {};
       checkedSkills.forEach(function (s) { checkedSet[s] = true; });
@@ -478,7 +559,6 @@
         });
       }
 
-      // Update live insertion preview.
       if (skillsPreview) {
         skillsPreview.textContent = "";
         if (!checkedSkills.length) {
@@ -503,7 +583,6 @@
         }
       }
 
-      // Show mode-specific PDF warning if needed.
       if (pdfModeWarn && isPdf) {
         var modeOk = mode === "append" ? form.dataset.pdfAppendOk === "1" : form.dataset.pdfLabelOk === "1";
         var reason = mode === "append" ? form.dataset.pdfAppendReason : form.dataset.pdfLabelReason;
@@ -516,7 +595,6 @@
         }
       }
 
-      // Update export bar summary.
       var parts = [];
       if (checkedSkills.length) {
         parts.push(checkedSkills.length + " skill" + (checkedSkills.length === 1 ? "" : "s"));
@@ -535,7 +613,7 @@
       } else {
         selSummary.textContent = "Selected: " + parts.join(" · ");
         selDetail.textContent = checkedSkills.length
-          ? (mode === "append" ? "Skills appended inline." : "Skills added on labeled line.")
+          ? (mode === "append" ? "Skills placed in matching subheadings." : "Skills added on labeled line.")
           : "Only bullet rewrites will be applied.";
       }
     }
@@ -616,7 +694,6 @@
       });
     });
 
-    // Intercept tailored resume download so PDF skip warnings / errors appear inline immediately.
     var bypassFetch = false;
     document.querySelectorAll(".js-bypass-fetch").forEach(function (btn) {
       btn.addEventListener("click", function () { bypassFetch = true; });

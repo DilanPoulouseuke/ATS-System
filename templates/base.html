@@ -17,24 +17,42 @@
 </head>
 <body>
   <header class="top">
-    <div class="top-left">
-      <a href="{{ url_for('index') }}" class="brand">ATS<span>Check</span></a>
-      <span class="tag">runs offline &middot; your resume is never sent to a third party</span>
+    <div class="top-inner">
+      <div class="top-left">
+        <a href="{{ url_for('index') }}" class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+          </span>
+          ATS<span>Check</span>
+        </a>
+        <span class="offline-pill" title="No external APIs or network calls">
+          <span class="offline-dot"></span>
+          100% offline &amp; private
+        </span>
+      </div>
+      <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Toggle dark mode">
+        <svg class="icon icon-sm" id="theme-icon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        <span id="theme-label">Dark</span>
+      </button>
     </div>
-    <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Toggle dark mode">Theme</button>
   </header>
   <main class="wrap">
     {% with msgs = get_flashed_messages() %}{% for m in msgs %}<div class="flash" role="alert">{{ m }}</div>{% endfor %}{% endwith %}
     {% block content %}{% endblock %}
   </main>
-  <footer class="foot">Scores are heuristic estimates of keyword and format fit, not a prediction of any real employer's ATS.</footer>
+  <footer class="foot">Scores are heuristic estimates of keyword and format fit, not a prediction of any real employer's ATS. Files are auto-deleted after 1 hour.</footer>
   <script>
     (function () {
       var btn = document.getElementById("theme-toggle");
+      var label = document.getElementById("theme-label");
+      var icon = document.getElementById("theme-icon");
       if (!btn) return;
+      var moonSvg = '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
+      var sunSvg = '<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>';
       function syncLabel() {
         var dark = document.documentElement.getAttribute("data-theme") === "dark";
-        btn.textContent = dark ? "Light mode" : "Dark mode";
+        if (label) label.textContent = dark ? "Light" : "Dark";
+        if (icon) icon.innerHTML = dark ? sunSvg : moonSvg;
       }
       syncLabel();
       btn.addEventListener("click", function () {

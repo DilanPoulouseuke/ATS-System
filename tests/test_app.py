@@ -990,3 +990,300 @@ def test_pdf_custom_ttf_survives_trailing_period_redactions(client):
     )
     assert missing.status_code == 404
     assert "expired" in missing.get_json()["error"].lower()
+
+
+def test_pdf_merges_split_same_baseline_skill_line():
+    import pdfplumber
+    from ats_core.export import tailor_pdf
+
+    # Simulate a LaTeX/Word PDF where PyMuPDF splits one visual line into two fragments
+    # separated by a 14pt gap on the exact same baseline.
+    pdf = pymupdf.open()
+    pg = pdf.new_page()
+    pg.insert_text((40, 80), "Skills", fontsize=11, fontname="tibo")
+    pg.insert_text((40, 98), "Data Analytics & Visualization: SQL ", fontsize=10, fontname="tiro")
+    # Second fragment sits 14pt to the right on the exact same y=98 baseline:
+    x_first_end = 40 + pymupdf.get_text_length("Data Analytics & Visualization: SQL ", fontname="tiro", fontsize=10)
+    pg.insert_text((x_first_end + 14, 98), "(Joins, CTEs), Pandas, Tableau.", fontsize=10, fontname="tiro")
+    pg.insert_text((40, 114), "Tools & Frameworks: Excel, Git, GitHub.", fontsize=10, fontname="tiro")
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    out_pdf, skipped = tailor_pdf(
+        pdf_bytes,
+        ["Statistics"],
+        skill_mode="append",
+        placements={"Statistics": "group:0"},
+    )
+    assert skipped == []
+    text = pdfplumber.open(io.BytesIO(out_pdf)).pages[0].extract_text()
+    assert "Tableau, Statistics." in text
+    assert "Tools & Frameworks: Excel, Git, GitHub." in text
+
+
+def test_pdf_tight_full_line_shifts_lower_content_cleanly():
+    import pdfplumber
+    from ats_core.export import preflight_pdf, tailor_pdf
+
+    # Full-width Skills line with zero blank vertical gap before the next subheading line.
+    pdf = pymupdf.open()
+    pg = pdf.new_page(width=595, height=842)
+    pg.insert_text((40, 80), "Skills", fontsize=11, fontname="tibo")
+    long_line = (
+        "Data Analytics & Visualization: SQL (Joins, CTEs), Python, Pandas, NumPy, "
+        "Matplotlib, Seaborn, Tableau, Power BI, Looker, Spark."
+    )
+    pg.insert_text((40, 98), long_line, fontsize=9.5, fontname="tiro")
+    pg.insert_text((40, 111), "Tools & Frameworks: Excel, Git, GitHub.", fontsize=9.5, fontname="tiro")
+    pg.insert_text((40, 128), "Certifications: AWS Certified Cloud Practitioner", fontsize=9.5, fontname="tiro")
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    pf = preflight_pdf(pdf_bytes, sample_skills=["Statistics"], skill_mode="append")
+    assert pf["skills_editable"] is True
+
+    out_pdf, skipped = tailor_pdf(
+        pdf_bytes,
+        ["Statistics", "VBA"],
+        skill_mode="append",
+        placements={"Statistics": "group:0", "VBA": "group:1"},
+    )
+    assert skipped == []
+    doc = pymupdf.open(stream=out_pdf, filetype="pdf")
+    assert doc.page_count == 1
+    doc.close()
+
+    text = pdfplumber.open(io.BytesIO(out_pdf)).pages[0].extract_text()
+    assert "Statistics" in text
+    assert "VBA" in text
+    # Statistics must appear strictly BEFORE Tools & Frameworks (not colliding or after Certifications).
+    assert text.index("Data Analytics") < text.index("Statistics") < text.index("Tools & Frameworks")
+    assert "GitHub, VBA." in text
+    cert_line = next(l for l in text.splitlines() if l.startswith("Certifications:"))
+    assert "Statistics" not in cert_line and "VBA" not in cert_line
+
+
+def test_pdf_follows_unlabeled_continuation_line():
+    import pdfplumber
+    from ats_core.export import tailor_pdf
+
+    pdf = pymupdf.open()
+    pg = pdf.new_page(width=595, height=842)
+    pg.insert_text((40, 80), "Skills", fontsize=11, fontname="tibo")
+    pg.insert_text((40, 98), "Data Analytics & Visualization: SQL, Python,", fontsize=10, fontname="tiro")
+    pg.insert_text((40, 112), "Pandas, Matplotlib, Tableau.", fontsize=10, fontname="tiro")
+    pg.insert_text((40, 128), "Tools & Frameworks: Excel, Git.", fontsize=10, fontname="tiro")
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    out_pdf, skipped = tailor_pdf(
+        pdf_bytes,
+        ["Statistics"],
+        skill_mode="append",
+        placements={"Statistics": "group:0"},
+    )
+    assert skipped == []
+    text = pdfplumber.open(io.BytesIO(out_pdf)).pages[0].extract_text()
+    assert "Tableau, Statistics." in text
+    assert "Tools & Frameworks: Excel, Git." in text
+
+
+def test_structure_merges_continuations_and_drops_bogus_skills_lines(client):
+    from ats_core.structure import parse_resume_structure
+
+    resume = [
+        "Alex Rivera",
+        "alex.rivera@example.com | +1 415-555-0199 | linkedin.com/in/alexrivera",
+        "Summary",
+        "Data analyst specializing in analytics, BI dashboards, and automation.",
+        "Experience",
+        "- Built SQL and Python reporting pipelines reducing close time by 35%",
+        "Education",
+        "B.Sc. Data Science, State University",
+        "Skills",
+        "Data Analytics & Visualization: SQL (Joins, CTEs), Python,",
+        "Pandas, Matplotlib, Seaborn, Tableau.",
+        "Tools & Frameworks: Power BI (DAX), Excel, MySQL, PostgreSQL, Git, GitHub.",
+        "AI & Automation: LLMs, RAG, Prompt Engineering,",
+        "LangChain, n8n.",
+        "CERTIFICATIONS & COURSES",
+        "- Google Data Analytics Professional Certificate (Coursera, 2024)",
+        "- Microsoft Azure Fundamentals (2025)",
+        "- Built automated reporting capstone project using Python and SQL",
+        "- Completed SQL Mastery Bootcamp on Udemy",
+    ]
+    struct = parse_resume_structure("\n".join(resume))
+    labels = [g["display_label"] for g in struct["skills_groups"]]
+    assert labels == [
+        "Data Analytics & Visualization",
+        "Tools & Frameworks",
+        "AI & Automation",
+    ]
+    assert "Pandas" in struct["skills_groups"][0]["items"]
+    assert "LangChain" in struct["skills_groups"][2]["items"]
+
+    # Confirm the rendered dropdown has zero "Skills line N" entries.
+    jd = (
+        "Hiring a Data Analyst skilled in SQL, Python, Tableau, Power BI, Statistics, "
+        "Excel, Git, LLMs, and VBA for business reporting and automation across teams."
+    )
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (io.BytesIO(("\n".join(resume) + "\n").encode()), "r.txt"), "job_description": jd},
+        content_type="multipart/form-data",
+    )
+    html = client.get(r.headers["Location"]).get_data(as_text=True)
+    assert "Skills line " not in html
+    assert "Data Analytics &amp; Visualization" in html
+    assert "Tools &amp; Frameworks" in html
+    assert "AI &amp; Automation" in html
+
+    # Confirm Statistics lands at the end of line 2 (Tableau.), not line 1.
+    token = r.headers["Location"].rsplit("/", 1)[1]
+    dl = client.post(
+        f"/download/{token}/resume",
+        data={"add": ["Statistics"], "skill_mode": "append", "placement_Statistics": "group:0"},
+    )
+    out = dl.data.decode("utf-8")
+    assert "Tableau, Statistics" in out
+    assert "CERTIFICATIONS & COURSES\n- Google Data Analytics" in out
+
+
+def test_skills_section_strictly_excludes_education_and_invented_categories(client):
+    import re
+    from ats_core.structure import is_hard_section_boundary, match_top_level_section, parse_resume_structure
+
+    # Decorated, letter-spaced, icon-prefixed, and inline Education headers must all stop Skills.
+    assert match_top_level_section("EDUCATION") == "education"
+    assert match_top_level_section("E D U C A T I O N") == "education"
+    assert match_top_level_section("\uf19d Education & Training") == "education"
+    assert match_top_level_section("03. Academic Background") == "education"
+    assert is_hard_section_boundary("Education: B.Sc. Computer Science") is True
+    assert is_hard_section_boundary("Academic Background: State University") is True
+    assert is_hard_section_boundary("Relevant Coursework: DBMS, Operating Systems") is True
+
+    resume_variants = [
+        "Alex Rivera",
+        "alex.rivera@example.com | +1 415-555-0199 | linkedin.com/in/alexrivera",
+        "Summary",
+        "Data analyst specializing in analytics, BI dashboards, and automation workflows.",
+        "Experience",
+        "- Built SQL and Python reporting pipelines reducing close time by 35%",
+        "TECHNICAL SKILLS",
+        "• Data Analytics & Visualization: SQL (Joins, CTEs), Python,",
+        "Pandas, Matplotlib, Seaborn, Tableau.",
+        "• Tools & Frameworks: Power BI (DAX), Excel, MySQL, PostgreSQL, Git, GitHub.",
+        "• AI & Automation: LLMs, RAG, Prompt Engineering.",
+        "\uf19d EDUCATION & CERTIFICATIONS",
+        "University: State University of Technology",
+        "Degree: B.Sc. in Data Science",
+        "Relevant Coursework: Database Systems, Operating Systems",
+        "CGPA: 8.9/10",
+    ]
+    struct = parse_resume_structure("\n".join(resume_variants))
+    labels = [g["display_label"] for g in struct["skills_groups"]]
+    assert labels == [
+        "Data Analytics & Visualization",
+        "Tools & Frameworks",
+        "AI & Automation",
+    ]
+    assert struct["has_subheadings"] is True
+    assert struct["heading_label"] == "Technical Skills"
+
+    # Also verify inline "Education: ..." inside a Skills section stops immediately.
+    inline_edu = [
+        "Skills",
+        "Languages: Python, SQL",
+        "Tools: Git, Docker",
+        "Education: B.Tech Computer Science, ABC Institute",
+        "University: ABC Institute",
+        "CGPA: 8.5",
+    ]
+    s_inline = parse_resume_structure("\n".join(inline_edu))
+    assert [g["display_label"] for g in s_inline["skills_groups"]] == ["Languages", "Tools"]
+
+    # Also verify "EDUCATIONAL BACKGROUND" (exact phrasing from real resumes) stops Skills.
+    edu_bg = [
+        "TECHNICAL SKILLS",
+        "Data Analytics & Visualization: SQL, Python,",
+        "ETL, JSON, Advanced Excel.",
+        "Tools & Frameworks: Power BI, Excel, Git.",
+        "EDUCATIONAL BACKGROUND",
+        "Bachelor of Technology - Artificial Intelligence",
+        "Some Institute of Technology",
+    ]
+    s_edu_bg = parse_resume_structure("\n".join(edu_bg))
+    assert [g["display_label"] for g in s_edu_bg["skills_groups"]] == [
+        "Data Analytics & Visualization",
+        "Tools & Frameworks",
+    ]
+    assert "EDUCATIONAL BACKGROUND" not in str(s_edu_bg["skills_groups"])
+
+    # Render results HTML and confirm the dropdown lists ONLY the real Skills subheadings.
+    jd = (
+        "Hiring a Data Analyst skilled in SQL, Python, Tableau, Power BI, Statistics, "
+        "Excel, Git, LLMs, and VBA for business reporting and automation across teams."
+    )
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (io.BytesIO(("\n".join(resume_variants) + "\n").encode("utf-8")), "r.txt"), "job_description": jd},
+        content_type="multipart/form-data",
+    )
+    html = client.get(r.headers["Location"]).get_data(as_text=True)
+    m = re.search(r'<select[^>]*name="placement_VBA"[^>]*>(.*?)</select>', html, re.S)
+    assert m is not None
+    options = [re.sub(r"\s+", " ", opt).strip() for opt in re.findall(r"<option[^>]*>(.*?)</option>", m.group(1), re.S)]
+    assert options == [
+        "Data Analytics &amp; Visualization",
+        "Tools &amp; Frameworks",
+        "AI &amp; Automation",
+    ]
+    assert "Core Technical Skills" not in html
+    assert "Additional skills:&quot; line</option>" not in html
+
+
+def test_pdf_visual_heading_boundary_stops_skills_at_unknown_section(client):
+    import re
+    from ats_core.export import parse_pdf_resume_structure
+
+    # Build a PDF with an unknown ALL-CAPS section heading ('SCHOLASTICS') styled identically to 'TECHNICAL SKILLS'.
+    pdf = pymupdf.open()
+    pg = pdf.new_page(width=595, height=842)
+    pg.insert_text((40, 60), "Alex Rivera", fontsize=14, fontname="tibo")
+    pg.insert_text((40, 76), "alex.rivera@example.com | +1 415-555-0199", fontsize=10, fontname="tiro")
+    pg.insert_text((40, 98), "EXPERIENCE", fontsize=11, fontname="tibo")
+    pg.insert_text((40, 114), "- Built Python and SQL analytics pipelines reducing reporting time by 40 percent", fontsize=10, fontname="tiro")
+    pg.insert_text((40, 130), "- Automated Excel and Power BI dashboards serving fifty finance stakeholders", fontsize=10, fontname="tiro")
+    pg.insert_text((40, 152), "TECHNICAL SKILLS", fontsize=11, fontname="tibo")
+    pg.insert_text((40, 168), "Data Analytics & Visualization: SQL, Python, Tableau.", fontsize=10, fontname="tiro")
+    pg.insert_text((40, 184), "Tools & Frameworks: Power BI, Excel, Git, GitHub.", fontsize=10, fontname="tiro")
+    pg.insert_text((40, 208), "SCHOLASTICS", fontsize=11, fontname="tibo")
+    pg.insert_text((40, 224), "University: State Institute of Technology", fontsize=10, fontname="tiro")
+    pg.insert_text((40, 240), "Degree: Bachelor of Science in Data Science", fontsize=10, fontname="tiro")
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    struct = parse_pdf_resume_structure(pdf_bytes)
+    assert struct is not None
+    assert [g["display_label"] for g in struct["skills_groups"]] == [
+        "Data Analytics & Visualization",
+        "Tools & Frameworks",
+    ]
+    assert struct["heading_label"] == "Technical Skills"
+
+    jd = (
+        "Hiring a Data Analyst skilled in SQL, Python, Tableau, Power BI, Statistics, "
+        "Excel, Git, and VBA for business reporting and automation across finance teams."
+    )
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (io.BytesIO(pdf_bytes), "scholastics.pdf"), "job_description": jd},
+        content_type="multipart/form-data",
+    )
+    html = client.get(r.headers["Location"]).get_data(as_text=True)
+    m = re.search(r'<select[^>]*name="placement_VBA"[^>]*>(.*?)</select>', html, re.S)
+    assert m is not None
+    options = [re.sub(r"\s+", " ", opt).strip() for opt in re.findall(r"<option[^>]*>(.*?)</option>", m.group(1), re.S)]
+    assert options == ["Data Analytics &amp; Visualization", "Tools &amp; Frameworks"]
+    assert "University" not in m.group(1)
+    assert "SCHOLASTICS" not in m.group(1)

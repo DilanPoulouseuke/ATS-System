@@ -24,14 +24,26 @@ _SKILL_PHRASES = skill_phrases()
 SECTION_ALIASES = {
     "experience": [
         "experience", "work experience", "professional experience", "employment",
-        "work history", "career history", "professional background",
+        "work history", "career history", "professional background", "internships",
     ],
-    "education": ["education", "academic background", "qualifications"],
+    "education": [
+        "education", "educational background", "academic background", "qualifications", "academics",
+        "academic qualifications", "academic credentials", "education history",
+        "education details", "education & certifications", "education and certifications",
+        "education & training", "education and training", "higher education",
+    ],
     "skills": [
         "skills", "technical skills", "core competencies", "technologies",
-        "core skills", "tech stack", "technical competencies",
+        "core skills", "tech stack", "technical competencies", "key skills",
+        "relevant skills", "skills & tools", "skills and tools",
+        "skills & technologies", "skills and technologies",
+        "skills & expertise", "skills and expertise",
+        "technical skills & tools", "technical skills and tools",
     ],
-    "projects": ["projects", "personal projects", "academic projects", "key projects", "relevant projects"],
+    "projects": [
+        "projects", "personal projects", "academic projects", "key projects",
+        "relevant projects", "technical projects", "selected projects",
+    ],
     "summary": [
         "summary", "professional summary", "profile", "objective",
         "about me", "executive summary",
@@ -127,8 +139,13 @@ def detect_sections(text: str) -> dict:
 
 
 _EXTRA_BOUNDARY_HEADINGS = {
-    "certifications", "achievements", "awards", "languages", "interests",
-    "publications", "volunteer", "volunteering", "references",
+    "certifications", "certification", "certificates", "certifications & courses",
+    "certifications and courses", "licenses & certifications", "achievements",
+    "awards", "awards & honors", "honors & awards", "languages", "interests",
+    "hobbies", "publications", "volunteer", "volunteering", "references",
+    "extracurricular", "extracurricular activities", "courses", "coursework",
+    "relevant coursework", "positions of responsibility", "leadership",
+    "declaration", "additional information",
 }
 
 
@@ -137,14 +154,18 @@ def extract_sections(text: str) -> dict[str, str]:
     sections: dict[str, list[str]] = {"header": []}
     current = "header"
     for line in text.splitlines():
-        norm = line.strip().lower().rstrip(":")
+        norm = re.sub(r"[\ue000-\uf8ff]+", " ", line).strip().lower().rstrip(":")
+        norm = re.sub(r"\s+", " ", norm)
         matched = None
-        if norm and len(norm) < 40:
+        if norm and len(norm) < 48 and "," not in norm:
             for key, aliases in SECTION_ALIASES.items():
                 if norm in aliases or any(norm == a or norm.startswith(a + ":") for a in aliases):
                     matched = key
                     break
-            if matched is None and norm in _EXTRA_BOUNDARY_HEADINGS:
+            if matched is None and (
+                norm in _EXTRA_BOUNDARY_HEADINGS
+                or any(norm.startswith(p) for p in ("education ", "education&", "educational ", "certifications ", "certifications&"))
+            ):
                 matched = "other"
         if matched is not None:
             current = matched

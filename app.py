@@ -29,6 +29,7 @@ from ats_core.export import (
     add_skills_to_text,
     extract_style_profile,
     generate_ats_docx,
+    parse_pdf_resume_structure,
     preflight_pdf,
     tailor_pdf,
 )
@@ -216,7 +217,11 @@ def _save_analysis(
             "label": {"editable": label_pf["skills_editable"], "reason": label_pf["skills_reason"]},
         }
 
-    structure = parse_resume_structure(resume_text)
+    structure = None
+    if ext == ".pdf":
+        structure = parse_pdf_resume_structure(source_bytes)
+    if not structure or not structure.get("has_skills_section"):
+        structure = parse_resume_structure(resume_text)
     style_profile = extract_style_profile(source_bytes, ext)
     missing_all = list(dict.fromkeys(result.get("hard_missing", []) + result.get("custom_missing", [])))
     skill_placements = plan_skill_placements(structure, missing_all)
@@ -345,12 +350,26 @@ def results(token):
         r.get("kw_missing", []),
     ) if job_text else []
     pack_label = dict(AVAILABLE_PACKS).get(d.get("skill_pack", "all"), "All skills")
-    structure = d.get("structure") or parse_resume_structure(d.get("resume_text", ""))
-    missing_all = list(dict.fromkeys(r.get("hard_missing", []) + r.get("custom_missing", [])))
-    skill_placements = d.get("skill_placements") or plan_skill_placements(structure, missing_all)
+    structure = d.get("structure")
+    # Recompute stale cached structures created before Skills-only boundary isolation.
+    if not structure or "heading_label" not in structure:
+        ext = d.get("file_ext", "")
+        source_path = RESULT_DIR / f"{token}.source{ext}"
+        structure = parse_pdf_resume_structure(source_path.read_bytes()) if (ext == ".pdf" and source_path.exists()) else None
+        if not structure or not structure.get("has_skills_section"):
+            structure = parse_resume_structure(d.get("resume_text", ""))
+        missing_all = list(dict.fromkeys(r.get("hard_missing", []) + r.get("custom_missing", [])))
+        skill_placements = plan_skill_placements(structure, missing_all)
+    else:
+        missing_all = list(dict.fromkeys(r.get("hard_missing", []) + r.get("custom_missing", [])))
+        skill_placements = d.get("skill_placements") or plan_skill_placements(structure, missing_all)
     placement_map = {item["skill"]: item for item in skill_placements}
-    skills_body = extract_sections(d.get("resume_text", "")).get("skills", "")
-    skills_tail = next((l.strip() for l in reversed(skills_body.splitlines()) if l.strip()), "")
+    groups = structure.get("skills_groups") or []
+    if groups:
+        skills_tail = (groups[-1].get("full_text") or "").strip()
+    else:
+        skills_body = extract_sections(d.get("resume_text", "")).get("skills", "")
+        skills_tail = next((l.strip() for l in reversed(skills_body.splitlines()) if l.strip()), "")
     if len(skills_tail) > 64:
         skills_tail = "…" + skills_tail[-61:]
     return render_template(

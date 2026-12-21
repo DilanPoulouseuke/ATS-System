@@ -7,6 +7,20 @@ Upload a resume (`PDF`/`DOCX`/`TXT`) + paste a job description to get a transpar
     SECRET_KEY=change-me python app.py        # or: gunicorn app:app
     pip install -r requirements-dev.txt && python -m pytest -v
 
+### Windows Workflow (no manual `python app.py`)
+- **Double-click `start.bat`** — starts Flask with live auto-reload (`FLASK_DEBUG=1`) and opens `http://127.0.0.1:5000` (or just opens the browser if already running).
+- **Double-click `test.bat`** — runs the full `pytest` suite and keeps results visible.
+- **Silent background mode (no console window)**:
+  - Start: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\start_background.ps1`
+  - Status: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\status.ps1`
+  - Stop: double-click `stop.bat` (or run `scripts\stop.ps1`)
+- **Optional auto-start on Windows login**:
+  - Enable: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\toggle_autostart.ps1 -Action enable`
+  - Disable: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\toggle_autostart.ps1 -Action disable`
+- **Editor shortcuts**: `.vscode/launch.json` (`F5` debug with auto-reload) and `.vscode/tasks.json` (background start/stop/status and default test task).
+
+Logs and PID files live under `instance/` (already gitignored).
+
 ### Docker
     docker build -t ats-analyzer .
     docker run -p 5000:5000 -e SECRET_KEY=change-me ats-analyzer
