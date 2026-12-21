@@ -5,13 +5,27 @@
 {% set hard_item = (r.breakdown | selectattr('name', 'equalto', 'Hard skills') | list | first) %}
 {% set hard_weight = hard_item.weight if hard_item else 0 %}
 {% set hard_total = (r.hard_found | length) + (r.hard_missing | length) %}
+{% set req_sections = (1 if r.sections.experience else 0) + (1 if r.sections.education else 0) + (1 if r.sections.skills else 0) %}
+{% set pdf_has_issues = (pdf_preflight and (not pdf_preflight.skills_editable or (pdf_preflight.rewrite_status | selectattr('editable', 'equalto', false) | list | length > 0))) %}
+
+{% if previous_score is not none %}
+  {% set diff = r.total - previous_score %}
+  <div class="compare-banner {{ 'good' if diff >= 0 else 'bad' }}">
+    <strong>Before &rarr; After:</strong>
+    {{ previous_score }} &rarr; <strong>{{ r.total }}</strong>
+    ({{ '+' if diff >= 0 else '' }}{{ diff }} pts)
+    {% if previous_token %}
+      &middot; <a href="{{ url_for('results', token=previous_token) }}">View previous report</a>
+    {% endif %}
+  </div>
+{% endif %}
 
 <section class="grid2">
   <div class="card scorecard {{ tone }}">
     <div class="ring" id="score-ring" style="--p: {{ r.total }}"><span id="score-value">{{ r.total }}</span></div>
     <div>
-      <h2>{{ r.band }}</h2>
-      <p class="muted">out of 100 &middot; {{ r.words }} words</p>
+      <h2 id="score-band">{{ r.band }}</h2>
+      <p class="muted">out of 100 &middot; {{ r.words }} words &middot; {{ pack_label }}</p>
       <p class="muted small">{{ contact.name or 'Name not detected' }} &middot; {{ contact.email or 'no email' }} &middot; {{ contact.phone or 'no phone' }}</p>
       {% if contact.links %}
         <p class="muted small">{{ contact.links | join(' · ') }}</p>
@@ -19,70 +33,247 @@
       <p class="projected hidden" id="projected-note"></p>
     </div>
   </div>
-  <div class="card actions no-print">
-    <h3>Take it with you</h3>
-    <button type="submit" form="tailor-form" class="btn">Download tailored resume ({{ file_ext[1:]|upper }})</button>
-    <div class="btn-row">
-      <a class="btn ghost" href="{{ url_for('download_report', token=token) }}">Report (.json)</a>
-      <button type="button" class="btn ghost" onclick="window.print()">Print summary</button>
+  <div class="card summary-card no-print">
+    <h3>Report summary</h3>
+    <div class="stat-row">
+      <div class="stat">
+        <strong>{{ r.hard_found | length }}/{{ hard_total }}</strong>
+        <span>Tech skills</span>
+      </div>
+      <div class="stat">
+        <strong>{{ req_sections }}/3</strong>
+        <span>Core sections</span>
+      </div>
+      <div class="stat">
+        <strong>{{ w.rewrites | length }}</strong>
+        <span>Bullet fixes</span>
+      </div>
     </div>
-    <a class="btn ghost subtle" href="{{ url_for('index') }}">Analyze another resume</a>
-    <p class="muted small">Applies the skills and bullet rewrites checked below. Only verified technical skills are inserted into the Skills section.</p>
+    <a class="btn" href="#tailor-form">Tailor &amp; export resume &darr;</a>
+    <div class="btn-row">
+      <a class="btn ghost subtle" href="{{ url_for('download_report', token=token) }}">Report (.json)</a>
+      <button type="button" class="btn ghost subtle" onclick="window.print()">Print summary</button>
+    </div>
+    <a class="link-row" href="{{ url_for('index') }}">&larr; Analyze another resume</a>
   </div>
 </section>
 
-<form class="card no-print" id="tailor-form" method="POST" action="{{ url_for('download_resume', token=token) }}"
+<form class="card tailor-card no-print" id="tailor-form" method="POST" action="{{ url_for('download_resume', token=token) }}"
       data-base-score="{{ r.total }}"
       data-hard-weight="{{ hard_weight }}"
-      data-hard-total="{{ hard_total }}">
+      data-hard-total="{{ hard_total }}"
+      data-preview-url="{{ url_for('preview_score', token=token) }}"
+      data-filename="{{ filename }}"
+      data-token="{{ token }}"
+      data-pack="{{ pack_label }}"
+      data-file-ext="{{ file_ext[1:]|upper }}"
+      data-skills-tail="{{ skills_tail }}"
+      data-is-pdf="{{ '1' if file_ext == '.pdf' else '0' }}"
+      data-pdf-append-ok="{{ '1' if (not pdf_preflight or pdf_preflight.modes.append.editable) else '0' }}"
+      data-pdf-append-reason="{{ (pdf_preflight.modes.append.reason if (pdf_preflight and not pdf_preflight.modes.append.editable) else '') }}"
+      data-pdf-label-ok="{{ '1' if (not pdf_preflight or pdf_preflight.modes.label.editable) else '0' }}"
+      data-pdf-label-reason="{{ (pdf_preflight.modes.label.reason if (pdf_preflight and not pdf_preflight.modes.label.editable) else '') }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <input type="hidden" name="has_rewrite_controls" value="1">
-  <div class="section-head">
-    <h3>Tailor your resume</h3>
-    {% if r.hard_missing %}
-    <div class="mini-actions">
-      <button type="button" class="link-btn" data-toggle-group="add" data-checked="true">Select all skills</button>
-      <button type="button" class="link-btn" data-toggle-group="add" data-checked="false">Clear</button>
+
+  <div class="tailor-body">
+    <div class="section-head">
+      <div>
+        <h3>Tailor &amp; export your resume</h3>
+        <p class="muted small sub-lead">Review what to include below, then preview your exact score or download from the export bar.</p>
+      </div>
+      {% if r.hard_missing or r.get('custom_missing') %}
+      <div class="mini-actions">
+        <button type="button" class="link-btn" data-toggle-group="add" data-checked="true">Select all skills</button>
+        <button type="button" class="link-btn" data-toggle-group="add" data-checked="false">Clear</button>
+      </div>
+      {% endif %}
     </div>
+
+    {% if structure and (structure.skills_groups or structure.protected_lines) %}
+      <div class="layout-map">
+        <p class="label">Detected Skills layout</p>
+        <div class="layout-chips">
+          {% for g in structure.skills_groups %}
+            <span class="chip ok" title="{{ g.full_text }}">
+              {{ g.label or 'Skills list' }}
+            </span>
+          {% endfor %}
+          {% for p in structure.protected_lines %}
+            <span class="chip warn" title="Protected section — technical skills will never be inserted here">
+              {{ p.label }} (protected)
+            </span>
+          {% endfor %}
+        </div>
+        {% if style_profile and style_profile.body_font %}
+          <p class="style-note muted small">
+            Matched style: <strong>{{ style_profile.body_font }}</strong> {{ style_profile.body_size }}pt
+            <span class="swatch" style="background: {{ style_profile.body_color }}"></span>{{ style_profile.body_color }}
+            {% if style_profile.heading_color and style_profile.heading_color != style_profile.body_color %}
+              &middot; headings <span class="swatch" style="background: {{ style_profile.heading_color }}"></span>{{ style_profile.heading_color }}
+            {% endif %}
+          </p>
+        {% endif %}
+      </div>
+    {% endif %}
+
+    {% if r.hard_missing %}
+      <p class="label">1. Verified technical skills to add</p>
+      <p class="muted small">Check only skills you genuinely have. Each skill is automatically routed to the best-matching subheading.</p>
+      <div class="pick-grid">
+        {% for s in r.hard_missing %}
+          <label class="pick"><input type="checkbox" name="add" value="{{ s }}" class="skill-check"> <span>{{ s }}</span></label>
+        {% endfor %}
+      </div>
+    {% else %}
+      <p class="muted small">No missing technical skills detected from the job description.</p>
+    {% endif %}
+
+    {% if r.get('custom_missing') %}
+      <p class="label">Missing custom skills</p>
+      <div class="pick-grid">
+        {% for s in r.custom_missing %}
+          {% if s not in r.hard_missing %}
+          <label class="pick"><input type="checkbox" name="add" value="{{ s }}" class="skill-check"> <span>{{ s }}</span></label>
+          {% endif %}
+        {% endfor %}
+      </div>
+    {% endif %}
+
+    {% if r.hard_missing or r.get('custom_missing') %}
+      <div class="mode-box">
+        <p class="label">How to insert selected skills</p>
+        <div class="mode-options">
+          <label class="mode-option">
+            <input type="radio" name="skill_mode" value="append" checked>
+            <div>
+              <strong>Place in matching subheading <span class="badge ok">Smart</span></strong>
+              <span class="muted small">Routes each skill (e.g. VBA &rarr; Programming/Data) and avoids Certifications.</span>
+            </div>
+          </label>
+          <label class="mode-option">
+            <input type="radio" name="skill_mode" value="label">
+            <div>
+              <strong>Add "Additional skills:" line</strong>
+              <span class="muted small">Places all selected terms on one separate line at the end of Skills.</span>
+            </div>
+          </label>
+        </div>
+
+        {% if structure and structure.skills_groups %}
+          <div class="placement-list hidden" id="placement-list">
+            <p class="label">Skill placement (customize if needed)</p>
+            {% for s in r.hard_missing %}
+              {% set info = placement_map.get(s) %}
+              <div class="placement-row hidden" data-skill="{{ s }}" data-rec-key="{{ info.target_key if info else '__new__' }}">
+                <div class="placement-skill">
+                  <strong>{{ s }}</strong>
+                  {% if info and info.reason %}
+                    <small class="muted">{{ info.reason }}</small>
+                  {% endif %}
+                </div>
+                <select name="placement_{{ s }}" class="placement-select" data-skill="{{ s }}" aria-label="Target subheading for {{ s }}">
+                  {% for g in structure.skills_groups %}
+                    <option value="{{ g.key }}" data-preview="{{ g.full_text }}" {% if info and info.target_key == g.key %}selected{% endif %}>
+                      {{ g.label or ('Skills line ' ~ loop.index) }}
+                    </option>
+                  {% endfor %}
+                  <option value="__label__" {% if info and info.target_key == '__label__' %}selected{% endif %}>Separate "Additional skills:" line</option>
+                </select>
+              </div>
+            {% endfor %}
+            {% for s in r.get('custom_missing', []) %}
+              {% if s not in r.hard_missing %}
+              {% set info = placement_map.get(s) %}
+              <div class="placement-row hidden" data-skill="{{ s }}" data-rec-key="{{ info.target_key if info else '__new__' }}">
+                <div class="placement-skill">
+                  <strong>{{ s }}</strong>
+                  {% if info and info.reason %}
+                    <small class="muted">{{ info.reason }}</small>
+                  {% endif %}
+                </div>
+                <select name="placement_{{ s }}" class="placement-select" data-skill="{{ s }}" aria-label="Target subheading for {{ s }}">
+                  {% for g in structure.skills_groups %}
+                    <option value="{{ g.key }}" data-preview="{{ g.full_text }}" {% if info and info.target_key == g.key %}selected{% endif %}>
+                      {{ g.label or ('Skills line ' ~ loop.index) }}
+                    </option>
+                  {% endfor %}
+                  <option value="__label__" {% if info and info.target_key == '__label__' %}selected{% endif %}>Separate "Additional skills:" line</option>
+                </select>
+              </div>
+              {% endif %}
+            {% endfor %}
+          </div>
+        {% endif %}
+
+        <div class="insertion-preview hidden" id="skills-preview"></div>
+        <p class="warn-line hidden" id="pdf-mode-warning"></p>
+      </div>
+    {% else %}
+      <input type="hidden" name="skill_mode" value="append">
+    {% endif %}
+
+    {% if r.kw_missing or r.soft_missing %}
+      <p class="muted small">Job-description keywords and soft skills stay as guidance below rather than being auto-inserted into Skills.</p>
+    {% endif %}
+
+    {% if w.rewrites %}
+      <div class="section-head sub">
+        <p class="label">{{ '2' if (r.hard_missing or r.get('custom_missing')) else '1' }}. Bullet rewrites ({{ w.rewrites|length }})</p>
+        <div class="mini-actions">
+          <button type="button" class="link-btn" data-toggle-group="rewrite" data-checked="true">All</button>
+          <button type="button" class="link-btn" data-toggle-group="rewrite" data-checked="false">None</button>
+        </div>
+      </div>
+      <div class="rewrite-list">
+        {% for old, new in w.rewrites %}
+        {% set pf = (pdf_preflight.rewrite_status[loop.index0] if (pdf_preflight and pdf_preflight.rewrite_status|length > loop.index0) else None) %}
+        <label class="rewrite-item {{ 'is-skipped' if (pf and not pf.editable) else '' }}">
+          <input type="checkbox" name="rewrite" value="{{ loop.index0 }}" data-pdf-ok="{{ '1' if (not pf or pf.editable) else '0' }}" checked>
+          <div class="diff">
+            {% if pf %}
+              {% if pf.editable and pf.fallback_font %}
+                <span class="badge info">PDF ready (matched font family)</span>
+              {% elif pf.editable %}
+                <span class="badge ok">PDF ready</span>
+              {% else %}
+                <span class="badge warn">Applies in DOCX &middot; skipped in PDF: {{ pf.reason }}</span>
+              {% endif %}
+            {% endif %}
+            <p class="old">{{ old }}</p>
+            <p class="new">{{ new }}</p>
+          </div>
+        </label>
+        {% endfor %}
+      </div>
+    {% endif %}
+
+    {% if pdf_preflight and pdf_preflight.has_tinted_bg %}
+      <p class="muted small note-gap">Tinted PDF background detected &mdash; bullet redactions will automatically match its fill color.</p>
     {% endif %}
   </div>
-  <p class="muted small">Select only skills that accurately describe your experience. Checking skills updates the projected score preview above.</p>
-  {% if r.hard_missing %}
-    <p class="label">Missing technical skills</p>
-    <div class="pick-grid">
-      {% for s in r.hard_missing %}
-        <label class="pick"><input type="checkbox" name="add" value="{{ s }}" class="skill-check"> <span>{{ s }}</span></label>
-      {% endfor %}
-    </div>
-  {% else %}
-    <p class="muted small">No missing technical skills detected.</p>
-  {% endif %}
-  {% if r.kw_missing or r.soft_missing %}
-    <p class="muted small">Job-description keywords and soft skills are shown below as guidance, and aren't auto-inserted into your Skills section.</p>
-  {% endif %}
 
-  {% if w.rewrites %}
-    <div class="section-head sub">
-      <p class="label">Bullet rewrites to apply ({{ w.rewrites|length }})</p>
-      <div class="mini-actions">
-        <button type="button" class="link-btn" data-toggle-group="rewrite" data-checked="true">All</button>
-        <button type="button" class="link-btn" data-toggle-group="rewrite" data-checked="false">None</button>
+  <div class="export-bar">
+    <div class="flash warn hidden" id="download-notice" role="status"></div>
+    <div class="export-meta">
+      <div>
+        <strong id="selection-summary">Ready to export</strong>
+        <span class="muted small" id="selection-detail">No changes selected yet.</span>
       </div>
+      <div class="score-pill hidden" id="bar-score-pill"></div>
     </div>
-    <div class="rewrite-list">
-      {% for old, new in w.rewrites %}
-      <label class="rewrite-item">
-        <input type="checkbox" name="rewrite" value="{{ loop.index0 }}" checked>
-        <div class="diff">
-          <p class="old">{{ old }}</p>
-          <p class="new">{{ new }}</p>
-        </div>
-      </label>
-      {% endfor %}
+    <div class="export-actions">
+      <button type="submit" form="tailor-form" class="btn export-primary" id="download-primary-btn">
+        Download tailored {{ file_ext[1:]|upper }}
+      </button>
+      <button type="submit" form="tailor-form" formaction="{{ url_for('reanalyze_tailored', token=token) }}" class="btn ghost js-bypass-fetch">
+        Re-analyze edits
+      </button>
+      <button type="submit" form="tailor-form" formaction="{{ url_for('download_ats_docx', token=token) }}" class="btn {{ 'ghost accent-outline' if pdf_has_issues else 'ghost subtle' }} js-bypass-fetch">
+        ATS-safe DOCX
+      </button>
     </div>
-    <p class="muted small">Add a measurable result to each rewrite (how much, how many, how fast). For PDFs, any rewrite that cannot fit safely on its original line is skipped instead of changing layout.</p>
-  {% endif %}
-
-  <button type="submit">Download tailored resume ({{ file_ext[1:]|upper }})</button>
+  </div>
 </form>
 
 {% set exp = r.get('experience_check') %}
@@ -138,18 +329,44 @@
 </section>
 
 <section class="grid2">
-  <div class="card"><h3>Tech skills</h3>
-    <p class="label ok">In your resume</p><p>{% for s in r.hard_found %}<span class="chip ok">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
-    <p class="label bad">Missing</p><p>{% for s in r.hard_missing %}<span class="chip bad">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p></div>
-  <div class="card"><h3>Soft skills</h3>
+  <div class="card">
+    <h3>Tech skills</h3>
+    <p class="label ok">In your resume</p>
+    <p>
+      {% for s in r.hard_found %}
+        {% set skills_only = s in r.get('hard_skills_only', []) %}
+        <span class="chip {{ 'warn' if skills_only else 'ok' }}" {% if skills_only %}title="Listed in Skills section only — consider showing it in an Experience bullet"{% endif %}>
+          {{ s }}{% if skills_only %} *{% endif %}
+        </span>
+      {% else %}<span class="muted">none</span>{% endfor %}
+    </p>
+    {% if r.get('hard_skills_only') %}
+      <p class="muted small">* Listed in Skills only — add an Experience or Project bullet showing use.</p>
+    {% endif %}
+    <p class="label bad">Missing</p>
+    <p>{% for s in r.hard_missing %}<span class="chip bad">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
+  </div>
+  <div class="card">
+    <h3>Soft skills</h3>
     <p class="label ok">In your resume</p><p>{% for s in r.soft_found %}<span class="chip ok">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
-    <p class="label bad">Missing</p><p>{% for s in r.soft_missing %}<span class="chip bad">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p></div>
+    <p class="label bad">Missing</p><p>{% for s in r.soft_missing %}<span class="chip bad">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
+  </div>
 </section>
 
 <section class="card"><h3>Job-description keywords</h3>
   <p class="label ok">Covered</p><p>{% for s in r.kw_found %}<span class="chip ok">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
   <p class="label bad">Missing</p><p>{% for s in r.kw_missing %}<span class="chip bad">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
 </section>
+
+{% if jd_segments %}
+<section class="card">
+  <div class="section-head">
+    <h3>Job description highlighter</h3>
+    <span class="small"><mark class="hl-ok">matched</mark> &nbsp; <mark class="hl-bad">missing</mark></span>
+  </div>
+  <p class="jd-highlighted">{% for seg in jd_segments %}{% if seg.status == 'ok' %}<mark class="hl-ok">{{ seg.text }}</mark>{% elif seg.status == 'bad' %}<mark class="hl-bad">{{ seg.text }}</mark>{% else %}{{ seg.text }}{% endif %}{% endfor %}</p>
+</section>
+{% endif %}
 
 {% if w.no_metric_examples %}
 <section class="card"><h3>Bullets with no numbers</h3>
@@ -162,27 +379,230 @@
   (function () {
     var form = document.getElementById("tailor-form");
     if (!form) return;
+
+    // Clear saved draft JD on successful analysis and record local history.
+    try {
+      sessionStorage.removeItem("ats-draft-jd");
+      var histKey = "ats-history";
+      var raw = localStorage.getItem(histKey);
+      var list = raw ? JSON.parse(raw) : [];
+      var tok = form.dataset.token;
+      list = list.filter(function (x) { return x.token !== tok; });
+      list.unshift({
+        token: tok,
+        filename: form.dataset.filename || "resume",
+        total: parseInt(form.dataset.baseScore || "0", 10),
+        pack: form.dataset.pack || "All skills",
+        when: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+      });
+      localStorage.setItem(histKey, JSON.stringify(list.slice(0, 8)));
+    } catch (e) {}
+
     var base = parseFloat(form.dataset.baseScore || "0");
     var hardWeight = parseFloat(form.dataset.hardWeight || "0");
     var hardTotal = parseInt(form.dataset.hardTotal || "0", 10);
-    var note = document.getElementById("projected-note");
+    var previewUrl = form.dataset.previewUrl;
+    var isPdf = form.dataset.isPdf === "1";
+    var skillsTail = form.dataset.skillsTail || "";
+    var fileExt = form.dataset.fileExt || "FILE";
 
-    function updateProjected() {
-      var selected = form.querySelectorAll('input[name="add"]:checked').length;
-      if (!selected || !hardTotal || !hardWeight) {
+    var note = document.getElementById("projected-note");
+    var barPill = document.getElementById("bar-score-pill");
+    var notice = document.getElementById("download-notice");
+    var skillsPreview = document.getElementById("skills-preview");
+    var pdfModeWarn = document.getElementById("pdf-mode-warning");
+    var selSummary = document.getElementById("selection-summary");
+    var selDetail = document.getElementById("selection-detail");
+    var timer = null;
+
+    function currentMode() {
+      var checked = form.querySelector('input[name="skill_mode"]:checked');
+      if (checked) return checked.value;
+      var hidden = form.querySelector('input[name="skill_mode"]');
+      return hidden ? hidden.value : "append";
+    }
+
+    function showNotice(msg, isError) {
+      if (!msg) {
+        notice.textContent = "";
+        notice.classList.add("hidden");
+        return;
+      }
+      notice.textContent = msg;
+      notice.classList.toggle("warn", !isError);
+      notice.classList.remove("hidden");
+      notice.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+
+    function updateSelectionUI() {
+      var checkedSkills = Array.prototype.map.call(
+        form.querySelectorAll('input[name="add"]:checked'),
+        function (el) { return el.value; }
+      );
+      var checkedRewrites = form.querySelectorAll('input[name="rewrite"]:checked');
+      var pdfOkRewrites = 0;
+      checkedRewrites.forEach(function (el) {
+        if (el.getAttribute("data-pdf-ok") !== "0") pdfOkRewrites += 1;
+      });
+      var mode = currentMode();
+
+      // Toggle per-skill placement dropdowns & build grouped preview.
+      var placementList = document.getElementById("placement-list");
+      var checkedSet = {};
+      checkedSkills.forEach(function (s) { checkedSet[s] = true; });
+      var groupedPreview = {};
+      var groupOrder = [];
+      var groupBaseText = {};
+
+      if (placementList) {
+        var rows = placementList.querySelectorAll(".placement-row");
+        var showList = mode === "append" && checkedSkills.length > 0;
+        placementList.classList.toggle("hidden", !showList);
+        rows.forEach(function (row) {
+          var s = row.getAttribute("data-skill");
+          var visible = showList && !!checkedSet[s];
+          row.classList.toggle("hidden", !visible);
+          if (visible) {
+            var sel = row.querySelector("select.placement-select");
+            var opt = sel && sel.options[sel.selectedIndex];
+            var key = sel ? sel.value : "__label__";
+            if (!groupedPreview[key]) {
+              groupedPreview[key] = [];
+              groupOrder.push(key);
+              groupBaseText[key] = key === "__label__"
+                ? "Additional skills:"
+                : ((opt && opt.getAttribute("data-preview")) || "Your Skills");
+            }
+            groupedPreview[key].push(s);
+          }
+        });
+      }
+
+      // Update live insertion preview.
+      if (skillsPreview) {
+        skillsPreview.textContent = "";
+        if (!checkedSkills.length) {
+          skillsPreview.classList.add("hidden");
+        } else if (mode === "append" && groupOrder.length) {
+          groupOrder.forEach(function (key) {
+            var line = document.createElement("div");
+            var baseTxt = (groupBaseText[key] || "").replace(/\.$/, "");
+            line.textContent = key === "__label__"
+              ? "Additional skills: " + groupedPreview[key].join(", ")
+              : baseTxt + ", " + groupedPreview[key].join(", ");
+            skillsPreview.appendChild(line);
+          });
+          skillsPreview.classList.remove("hidden");
+        } else if (mode === "append") {
+          var tail = skillsTail ? skillsTail.replace(/\.$/, "") : "Your Skills";
+          skillsPreview.textContent = "Preview: " + tail + ", " + checkedSkills.join(", ");
+          skillsPreview.classList.remove("hidden");
+        } else {
+          skillsPreview.textContent = "Preview: Additional skills: " + checkedSkills.join(", ");
+          skillsPreview.classList.remove("hidden");
+        }
+      }
+
+      // Show mode-specific PDF warning if needed.
+      if (pdfModeWarn && isPdf) {
+        var modeOk = mode === "append" ? form.dataset.pdfAppendOk === "1" : form.dataset.pdfLabelOk === "1";
+        var reason = mode === "append" ? form.dataset.pdfAppendReason : form.dataset.pdfLabelReason;
+        if (!modeOk && checkedSkills.length) {
+          pdfModeWarn.textContent = "Note for PDF: " + reason + " You can switch mode or use ATS-safe DOCX below.";
+          pdfModeWarn.classList.remove("hidden");
+        } else {
+          pdfModeWarn.textContent = "";
+          pdfModeWarn.classList.add("hidden");
+        }
+      }
+
+      // Update export bar summary.
+      var parts = [];
+      if (checkedSkills.length) {
+        parts.push(checkedSkills.length + " skill" + (checkedSkills.length === 1 ? "" : "s"));
+      }
+      if (checkedRewrites.length) {
+        var rwText = checkedRewrites.length + " rewrite" + (checkedRewrites.length === 1 ? "" : "s");
+        if (isPdf && pdfOkRewrites < checkedRewrites.length) {
+          rwText += " (" + pdfOkRewrites + " apply in " + fileExt + ")";
+        }
+        parts.push(rwText);
+      }
+
+      if (!parts.length) {
+        selSummary.textContent = "Original resume selected";
+        selDetail.textContent = "No edits checked — downloads your file unchanged.";
+      } else {
+        selSummary.textContent = "Selected: " + parts.join(" · ");
+        selDetail.textContent = checkedSkills.length
+          ? (mode === "append" ? "Skills appended inline." : "Skills added on labeled line.")
+          : "Only bullet rewrites will be applied.";
+      }
+    }
+
+    function setProjectedText(text) {
+      if (!text) {
         note.classList.add("hidden");
         note.textContent = "";
+        barPill.classList.add("hidden");
+        barPill.textContent = "";
+        return;
+      }
+      note.textContent = text;
+      note.classList.remove("hidden");
+      barPill.textContent = text;
+      barPill.classList.remove("hidden");
+    }
+
+    function updateFallbackEstimate() {
+      var selected = form.querySelectorAll('input[name="add"]:checked').length;
+      if (!selected || !hardTotal || !hardWeight) {
+        setProjectedText("");
         return;
       }
       var gain = (selected / hardTotal) * hardWeight;
       var projected = Math.min(100, Math.round(base + gain));
       var delta = projected - Math.round(base);
-      note.textContent = "Projected score with " + selected + " selected skill" + (selected === 1 ? "" : "s") + ": ~" + projected + " (+" + delta + " pts from hard skills)";
-      note.classList.remove("hidden");
+      setProjectedText(Math.round(base) + " → ~" + projected + " (+" + delta + " pts)");
     }
 
-    form.querySelectorAll('input[name="add"]').forEach(function (el) {
-      el.addEventListener("change", updateProjected);
+    function fetchExactPreview() {
+      var selectedSkills = form.querySelectorAll('input[name="add"]:checked').length;
+      var checkedRewrites = form.querySelectorAll('input[name="rewrite"]:checked').length;
+      if (!selectedSkills && checkedRewrites === 0) {
+        setProjectedText("");
+        return;
+      }
+      if (!previewUrl || !window.fetch) {
+        updateFallbackEstimate();
+        return;
+      }
+      var fd = new FormData(form);
+      fetch(previewUrl, {
+        method: "POST",
+        body: fd,
+        headers: { "X-Requested-With": "fetch" }
+      })
+        .then(function (resp) { return resp.ok ? resp.json() : null; })
+        .then(function (data) {
+          if (!data || typeof data.total !== "number") {
+            updateFallbackEstimate();
+            return;
+          }
+          var sign = data.delta >= 0 ? "+" : "";
+          setProjectedText(data.base_total + " → " + data.total + " (" + sign + data.delta + " pts)");
+        })
+        .catch(updateFallbackEstimate);
+    }
+
+    function schedulePreview() {
+      updateSelectionUI();
+      clearTimeout(timer);
+      timer = setTimeout(fetchExactPreview, 180);
+    }
+
+    form.querySelectorAll('input[name="add"], input[name="rewrite"], input[name="skill_mode"], select.placement-select').forEach(function (el) {
+      el.addEventListener("change", schedulePreview);
     });
 
     form.querySelectorAll("[data-toggle-group]").forEach(function (btn) {
@@ -192,11 +612,60 @@
         form.querySelectorAll('input[name="' + group + '"]').forEach(function (box) {
           box.checked = checked;
         });
-        updateProjected();
+        schedulePreview();
       });
     });
 
-    updateProjected();
+    // Intercept tailored resume download so PDF skip warnings / errors appear inline immediately.
+    var bypassFetch = false;
+    document.querySelectorAll(".js-bypass-fetch").forEach(function (btn) {
+      btn.addEventListener("click", function () { bypassFetch = true; });
+    });
+
+    form.addEventListener("submit", function (e) {
+      var submitter = e.submitter;
+      if (bypassFetch || (submitter && submitter.classList.contains("js-bypass-fetch"))) {
+        bypassFetch = false;
+        return;
+      }
+      if (!window.fetch) return;
+      e.preventDefault();
+      showNotice("");
+      var fd = new FormData(form);
+      fetch(form.action, {
+        method: "POST",
+        body: fd,
+        headers: { "X-Requested-With": "fetch" }
+      })
+        .then(function (resp) {
+          if (!resp.ok) {
+            return resp.json().catch(function () { return {}; }).then(function (data) {
+              showNotice(data.error || "Could not generate the tailored resume. Try ATS-safe DOCX.", true);
+            });
+          }
+          var warnHeader = resp.headers.get("X-ATS-Warning");
+          var disp = resp.headers.get("Content-Disposition") || "";
+          var match = disp.match(/filename="?([^";]+)"?/i);
+          var dlName = match ? match[1] : "tailored_resume";
+          return resp.blob().then(function (blob) {
+            var url = URL.createObjectURL(blob);
+            var a = document.createElement("a");
+            a.href = url;
+            a.download = dlName;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+            if (warnHeader) showNotice(warnHeader, false);
+          });
+        })
+        .catch(function () {
+          showNotice("Download failed. Please try again.", true);
+        });
+    });
+
+    updateSelectionUI();
+    fetchExactPreview();
   })();
 </script>
 {% endblock %}

@@ -21,9 +21,16 @@ def extract_text(path: str, ext: str) -> str:
                 if p.text.strip():
                     parts.append(p.text)
         parts.extend(p.text for p in d.paragraphs)
+        seen_cells = set()
         for t in d.tables:  # resumes often hide content in tables
             for row in t.rows:
-                parts.extend(c.text for c in row.cells)
+                for c in row.cells:
+                    tc = c._tc
+                    if tc in seen_cells:  # merged cells repeat across row.cells
+                        continue
+                    seen_cells.add(tc)
+                    if c.text.strip():
+                        parts.append(c.text)
         for section in d.sections:
             for p in section.footer.paragraphs:
                 if p.text.strip():

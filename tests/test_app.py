@@ -289,3 +289,704 @@ def test_results_page_unified_form_and_no_legacy_score_template(client):
     assert 'form="tailor-form"' in html
     assert 'name="has_rewrite_controls"' in html
     assert 'data-base-score=' in html
+
+
+def test_skills_json_packs_and_custom_skills():
+    from ats_core.scoring import score
+    from ats_core.skills import AVAILABLE_PACKS, find_skills
+    from ats_core.suggestions import analyze_writing
+
+    keys = {k for k, _ in AVAILABLE_PACKS}
+    assert {"all", "software", "data", "product", "marketing", "finance"} <= keys
+
+    pm_text = "Owned product strategy, roadmapping, OKRs, and user research with SQL."
+    found_pm = find_skills(pm_text, "hard", pack="product")
+    assert {"Product Strategy", "Roadmapping", "OKRs", "User Research", "SQL"} <= found_pm
+
+    res = score(
+        "\n".join(RESUME_LINES),
+        JD + " Experience with Polars and Fastly is nice to have.",
+        contact_info("\n".join(RESUME_LINES)),
+        analyze_writing("\n".join(RESUME_LINES)),
+        custom_skills="Polars, Fastly, Python",
+    )
+    assert "Python" in res["custom_found"]
+    assert "Polars" in res["custom_missing"]
+    assert "Fastly" in res["custom_missing"]
+
+
+def test_context_weighted_skills_only_flag():
+    from ats_core.scoring import score
+    from ats_core.suggestions import analyze_writing, build_tips
+
+    resume = "\n".join(RESUME_LINES)
+    contact = contact_info(resume)
+    writing = analyze_writing(resume)
+    res = score(resume, JD, contact, writing)
+
+    assert "Flask" in res["hard_demonstrated"]
+    assert "Python" in res["hard_skills_only"]
+    assert "SQL" in res["hard_skills_only"] or "Git" in res["hard_skills_only"] or "Python" in res["hard_skills_only"]
+    tips = build_tips(res, contact, writing)
+    assert any("Skills only" in t for t in tips)
+
+
+def test_docx_merged_cells_not_duplicated(tmp_path):
+    from ats_core.extract import extract_text
+
+    doc = docx.Document()
+    table = doc.add_table(rows=1, cols=2)
+    merged = table.cell(0, 0).merge(table.cell(0, 1))
+    merged.text = "UNIQUE_MERGED_PHRASE"
+    path = tmp_path / "merged.docx"
+    doc.save(path)
+
+    extracted = extract_text(str(path), ".docx")
+    assert extracted.count("UNIQUE_MERGED_PHRASE") == 1
+
+
+def test_jd_highlighter_segments():
+    from ats_core.scoring import highlight_jd
+
+    text = "Build APIs with Python and Kubernetes for scalable cloud services."
+    segs = highlight_jd(text, ["Python"], ["Kubernetes"], ["scalable"], ["services"])
+    assert "".join(s["text"] for s in segs) == text
+    statuses = {s["text"].lower(): s["status"] for s in segs if s["status"]}
+    assert statuses["python"] == "ok"
+    assert statuses["kubernetes"] == "bad"
+    assert statuses["scalable"] == "ok"
+
+
+def test_pdf_preflight_and_tinted_background():
+    from ats_core.export import preflight_pdf, tailor_pdf
+
+    pdf = pymupdf.open()
+    page = pdf.new_page()
+    # Draw a light tinted background behind the experience section.
+    page.draw_rect(pymupdf.Rect(30, 100, 560, 260), fill=(0.9, 0.92, 0.96), color=None)
+    y = 80
+    for line in RESUME_LINES:
+        page.insert_text((40, y), line, fontsize=11, fontname="tiro")
+        y += 16
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    pf = preflight_pdf(
+        pdf_bytes,
+        rewrites=[("Responsible for developing Flask REST APIs serving 2M requests per day", "Developed Flask REST APIs serving 2M requests per day")],
+        sample_skills=["Kubernetes"],
+    )
+    assert pf["skills_editable"] is True
+    assert pf["has_tinted_bg"] is True
+    assert pf["rewrite_status"][0]["editable"] is True
+
+    out_bytes, skipped = tailor_pdf(
+        pdf_bytes,
+        ["Kubernetes"],
+        rewrites=[("Responsible for developing Flask REST APIs serving 2M requests per day", "Developed Flask REST APIs serving 2M requests per day")],
+    )
+    assert skipped == []
+    doc = pymupdf.open(stream=out_bytes, filetype="pdf")
+    assert "Developed Flask REST APIs" in doc[0].get_text()
+    assert "Kubernetes" in doc[0].get_text()
+    doc.close()
+
+
+def test_ats_safe_docx_export(client):
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (make_pdf(), "r.pdf"), "job_description": JD},
+        content_type="multipart/form-data",
+    )
+    token = r.headers["Location"].rsplit("/", 1)[1]
+    dl = client.post(
+        f"/download/{token}/ats-docx",
+        data={"add": ["Kubernetes"], "has_rewrite_controls": "1", "rewrite": ["0"]},
+    )
+    assert dl.status_code == 200
+    assert "wordprocessingml" in dl.headers["Content-Type"]
+    out = docx.Document(io.BytesIO(dl.data))
+    assert len(out.tables) == 0
+    full_text = "\n".join(p.text for p in out.paragraphs)
+    assert "Jane Doe" in full_text
+    assert "Kubernetes" in full_text
+    assert "Developed Flask REST APIs" in full_text
+
+
+def test_server_preview_and_reanalyze_loop(client):
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (make_docx(), "r.docx"), "job_description": JD},
+        content_type="multipart/form-data",
+    )
+    token = r.headers["Location"].rsplit("/", 1)[1]
+
+    prev = client.post(
+        f"/results/{token}/preview",
+        data={"add": ["Kubernetes", "Django", "PostgreSQL"], "has_rewrite_controls": "1", "rewrite": ["0", "1"]},
+    )
+    assert prev.status_code == 200
+    pdata = prev.get_json()
+    assert pdata["total"] > pdata["base_total"]
+    assert pdata["delta"] == pdata["total"] - pdata["base_total"]
+
+    re_resp = client.post(
+        f"/results/{token}/reanalyze",
+        data={"add": ["Kubernetes", "Django"], "has_rewrite_controls": "1", "rewrite": ["0"]},
+    )
+    assert re_resp.status_code == 302
+    new_html = client.get(re_resp.headers["Location"]).get_data(as_text=True)
+    assert "Before &rarr; After" in new_html
+    assert "View previous report" in new_html
+
+
+def test_json_api_and_security_headers(client):
+    skills_resp = client.get("/api/skills")
+    assert skills_resp.status_code == 200
+    assert any(p["key"] == "product" for p in skills_resp.get_json()["packs"])
+    assert skills_resp.headers["X-Content-Type-Options"] == "nosniff"
+    assert "default-src 'self'" in skills_resp.headers["Content-Security-Policy"]
+
+    api_resp = client.post(
+        "/api/analyze",
+        data={"resume_file": (make_docx(), "r.docx"), "job_description": JD, "skill_pack": "software"},
+        content_type="multipart/form-data",
+    )
+    assert api_resp.status_code == 200
+    data = api_resp.get_json()
+    token = data["token"]
+    assert "result" in data and "urls" in data
+
+    tailor_resp = client.post(f"/api/tailor/{token}", json={"add": ["Kubernetes"], "rewrite": [0]})
+    assert tailor_resp.status_code == 200
+    out = docx.Document(io.BytesIO(tailor_resp.data))
+    text = "\n".join(p.text for p in out.paragraphs)
+    assert "Additional skills: Kubernetes" in text
+    assert "Developed Flask REST APIs" in text
+
+    missing_api = client.get("/api/results/" + "0" * 32)
+    assert missing_api.status_code == 404
+    assert "expired" in missing_api.get_json()["error"].lower()
+
+    missing_html = client.get("/results/" + "0" * 32)
+    assert missing_html.status_code == 404
+    assert "Analysis not found or expired" in missing_html.get_data(as_text=True)
+
+
+def test_csrf_enforced_when_enabled(client):
+    appmod.app.config["FORCE_CSRF_IN_TESTS"] = True
+    try:
+        home_html = client.get("/").get_data(as_text=True)
+        assert 'name="csrf_token"' in home_html
+        # Missing CSRF token is rejected.
+        bad = client.post(
+            "/analyze",
+            data={"resume_file": (make_docx(), "r.docx"), "job_description": JD},
+            content_type="multipart/form-data",
+        )
+        assert bad.status_code == 400
+
+        with client.session_transaction() as sess:
+            tok = sess["_csrf_token"]
+        good = client.post(
+            "/analyze",
+            data={"csrf_token": tok, "resume_file": (make_docx(), "r.docx"), "job_description": JD},
+            content_type="multipart/form-data",
+        )
+        assert good.status_code == 302
+    finally:
+        appmod.app.config.pop("FORCE_CSRF_IN_TESTS", None)
+
+
+def test_pdf_fetch_error_returns_json(client):
+    # Create a PDF without a Skills section so adding a skill triggers a clear ValueError.
+    pdf = pymupdf.open()
+    page = pdf.new_page()
+    y = 80
+    for line in [
+        "Jane Doe", "jane@example.com | +1 415-555-0134",
+        "Experience",
+        "- Built backend REST APIs in Python serving 100k users daily",
+        "- Deployed Docker containers on AWS cloud infrastructure",
+        "Education", "B.Sc. Computer Science",
+        "Additional background notes with several words to pass minimum text checks.",
+    ]:
+        page.insert_text((40, y), line, fontsize=11, fontname="tiro")
+        y += 18
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (io.BytesIO(pdf_bytes), "noskills.pdf"), "job_description": JD},
+        content_type="multipart/form-data",
+    )
+    token = r.headers["Location"].rsplit("/", 1)[1]
+    err = client.post(
+        f"/download/{token}/resume",
+        data={"add": ["Kubernetes"]},
+        headers={"X-Requested-With": "fetch"},
+    )
+    assert err.status_code == 422
+    assert "no recognizable Skills section" in err.get_json()["error"]
+
+
+def test_skill_mode_append_across_formats(client):
+    # DOCX append mode
+    r_docx = client.post(
+        "/analyze",
+        data={"resume_file": (make_docx(), "r.docx"), "job_description": JD},
+        content_type="multipart/form-data",
+    )
+    tok_docx = r_docx.headers["Location"].rsplit("/", 1)[1]
+    dl_docx = client.post(
+        f"/download/{tok_docx}/resume",
+        data={"add": ["Kubernetes", "Django"], "skill_mode": "append"},
+    )
+    assert dl_docx.status_code == 200
+    out_docx = docx.Document(io.BytesIO(dl_docx.data))
+    txt_docx = "\n".join(p.text for p in out_docx.paragraphs)
+    assert "communication, Kubernetes, Django" in txt_docx
+    assert "Additional skills:" not in txt_docx
+
+    # TXT append mode
+    source = ("\n".join(RESUME_LINES) + "\n").encode()
+    r_txt = client.post(
+        "/analyze",
+        data={"resume_file": (io.BytesIO(source), "r.txt"), "job_description": JD},
+        content_type="multipart/form-data",
+    )
+    tok_txt = r_txt.headers["Location"].rsplit("/", 1)[1]
+    dl_txt = client.post(
+        f"/download/{tok_txt}/resume",
+        data={"add": ["Kubernetes"], "skill_mode": "append"},
+    )
+    assert b"communication, Kubernetes" in dl_txt.data
+    assert b"Additional skills:" not in dl_txt.data
+
+    # PDF append mode with realistic room below Skills for wrapping a long list
+    pdf_doc = pymupdf.open()
+    pg = pdf_doc.new_page()
+    y = 80
+    for line in RESUME_LINES:
+        if line == "Certifications":
+            y += 28  # realistic blank space after Skills section before next heading
+        pg.insert_text((40, y), line, fontsize=11, fontname="tiro")
+        y += 16
+    pdf_with_room = io.BytesIO(pdf_doc.tobytes())
+    pdf_doc.close()
+
+    r_pdf = client.post(
+        "/analyze",
+        data={"resume_file": (pdf_with_room, "r.pdf"), "job_description": JD},
+        content_type="multipart/form-data",
+    )
+    tok_pdf = r_pdf.headers["Location"].rsplit("/", 1)[1]
+    dl_pdf = client.post(
+        f"/download/{tok_pdf}/resume",
+        data={"add": ["Kubernetes", "Django", "PostgreSQL", "CI/CD"], "skill_mode": "append"},
+    )
+    assert dl_pdf.status_code == 200
+    doc_pdf = pymupdf.open(stream=dl_pdf.data, filetype="pdf")
+    assert doc_pdf.page_count == 1
+    pdf_text = doc_pdf[0].get_text()
+    assert "Kubernetes" in pdf_text and "PostgreSQL" in pdf_text
+    assert "Additional skills:" not in pdf_text
+    doc_pdf.close()
+
+    # ATS-safe DOCX append mode
+    dl_ats = client.post(
+        f"/download/{tok_pdf}/ats-docx",
+        data={"add": ["Kubernetes"], "skill_mode": "append"},
+    )
+    out_ats = docx.Document(io.BytesIO(dl_ats.data))
+    txt_ats = "\n".join(p.text for p in out_ats.paragraphs)
+    assert "communication, Kubernetes" in txt_ats
+    assert "Additional skills:" not in txt_ats
+
+
+def test_pdf_wrapped_bullet_and_font_family_fallback():
+    from ats_core.export import _standard_font_name, preflight_pdf, tailor_pdf
+
+    # Verify expanded font family mapping covers common resume fonts.
+    assert _standard_font_name("calibri", {"flags": 0}) == "helv"
+    assert _standard_font_name("roboto", {"flags": 16}) == "hebo"
+    assert _standard_font_name("georgia", {"flags": 0}) == "tiro"
+    assert _standard_font_name("consolas", {"flags": 0}) == "cour"
+
+    # Build a PDF with a bullet wrapped across two lines.
+    pdf = pymupdf.open()
+    page = pdf.new_page()
+    page.insert_text((40, 80), "Experience", fontsize=11, fontname="hebo")
+    page.insert_text((40, 98), "- Responsible for developing scalable", fontsize=10, fontname="helv")
+    page.insert_text((48, 112), "REST APIs for millions of users", fontsize=10, fontname="helv")
+    page.insert_text((40, 140), "Skills", fontsize=11, fontname="hebo")
+    page.insert_text((40, 158), "Python, Flask", fontsize=10, fontname="helv")
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    rewrites = [("Responsible for developing scalable REST APIs for millions of users", "Developed scalable REST APIs for millions of users")]
+    pf = preflight_pdf(pdf_bytes, rewrites=rewrites, sample_skills=["Kubernetes"], skill_mode="append")
+    assert pf["rewrite_status"][0]["editable"] is True
+    assert pf["skills_editable"] is True
+
+    out_bytes, skipped = tailor_pdf(pdf_bytes, ["Kubernetes"], rewrites=rewrites, skill_mode="append")
+    assert skipped == []
+    doc = pymupdf.open(stream=out_bytes, filetype="pdf")
+    txt = doc[0].get_text()
+    assert "Developed" in txt
+    assert "Kubernetes" in txt
+    doc.close()
+
+
+def test_unified_tailor_export_bar_ui(client):
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (make_pdf(), "r.pdf"), "job_description": JD},
+        content_type="multipart/form-data",
+    )
+    html = client.get(r.headers["Location"]).get_data(as_text=True)
+    assert "Report summary" in html
+    assert "Tailor &amp; export your resume" in html
+    assert 'name="skill_mode" value="append" checked' in html
+    assert 'name="skill_mode" value="label"' in html
+    assert 'class="export-bar"' in html
+    assert html.count("id=\"download-primary-btn\"") == 1
+    assert "data-pdf-append-ok=" in html
+
+
+STRUCTURED_JD = """We are hiring a Financial Data Analyst. Required technical skills include Python, SQL, Excel,
+VBA, Power BI, and AWS. You will automate financial reporting, build dashboards, work with stakeholders,
+and deliver strong analytical communication across finance teams. Experience with Docker is a plus."""
+
+STRUCTURED_RESUME = [
+    "Alex Rivera",
+    "alex.rivera@example.com | +1 415-555-0199 | linkedin.com/in/alexrivera",
+    "Summary",
+    "Analyst focused on automated reporting and scalable data workflows.",
+    "Experience",
+    "- Built SQL and Python reporting pipelines reducing close time by 35%",
+    "- Automated monthly dashboards in Excel serving 50 finance stakeholders",
+    "Education",
+    "B.Sc. Finance, State University",
+    "Skills",
+    "Programming Languages: Python, SQL",
+    "BI & Analytics: Tableau, Excel",
+    "Cloud & DevOps: Git, Linux",
+    "Languages: English, Spanish",
+    "Certifications: AWS Certified Cloud Practitioner",
+]
+
+
+def test_structure_protects_certifications_and_routes_vba():
+    from ats_core.structure import parse_resume_structure, plan_skill_placements
+
+    struct = parse_resume_structure("\n".join(STRUCTURED_RESUME))
+    labels = [g["label"] for g in struct["skills_groups"]]
+    protected = [p["label"] for p in struct["protected_lines"]]
+
+    assert "Programming Languages" in labels
+    assert "BI & Analytics" in labels
+    assert "Cloud & DevOps" in labels
+    assert "Certifications" in protected
+    assert "Languages" in protected  # spoken English/Spanish protected!
+    assert "Certifications" not in labels
+
+    plan = {p["skill"]: p for p in plan_skill_placements(struct, ["VBA", "Power BI", "Docker"])}
+    assert plan["VBA"]["target_label"] in ("Programming Languages", "BI & Analytics")
+    assert plan["Power BI"]["target_label"] == "BI & Analytics"
+    assert plan["Docker"]["target_label"] == "Cloud & DevOps"
+
+
+def test_category_aware_insertion_docx_txt_pdf_and_ats_docx(client):
+    # TXT
+    txt_bytes = ("\n".join(STRUCTURED_RESUME) + "\n").encode("utf-8")
+    r_txt = client.post(
+        "/analyze",
+        data={"resume_file": (io.BytesIO(txt_bytes), "s.txt"), "job_description": STRUCTURED_JD},
+        content_type="multipart/form-data",
+    )
+    tok_txt = r_txt.headers["Location"].rsplit("/", 1)[1]
+    dl_txt = client.post(
+        f"/download/{tok_txt}/resume",
+        data={"add": ["VBA", "Power BI", "Docker"], "skill_mode": "append"},
+    )
+    out_txt = dl_txt.data.decode("utf-8")
+    assert "Certifications: AWS Certified Cloud Practitioner\n" in out_txt
+    assert "VBA" not in [l for l in out_txt.splitlines() if l.startswith("Certifications:")][0]
+    assert "BI & Analytics: Tableau, Excel, VBA, Power BI" in out_txt or "Programming Languages: Python, SQL, VBA" in out_txt
+    assert "Cloud & DevOps: Git, Linux, Docker" in out_txt
+
+    # DOCX with explicit user override moving VBA into Programming Languages
+    d = docx.Document()
+    for line in STRUCTURED_RESUME:
+        d.add_paragraph(line)
+    dbuf = io.BytesIO()
+    d.save(dbuf)
+    dbuf.seek(0)
+    r_docx = client.post(
+        "/analyze",
+        data={"resume_file": (dbuf, "s.docx"), "job_description": STRUCTURED_JD},
+        content_type="multipart/form-data",
+    )
+    tok_docx = r_docx.headers["Location"].rsplit("/", 1)[1]
+    dl_docx = client.post(
+        f"/download/{tok_docx}/resume",
+        data={"add": ["VBA", "Docker"], "skill_mode": "append", "placement_VBA": "group:0"},
+    )
+    out_doc = docx.Document(io.BytesIO(dl_docx.data))
+    lines = [p.text for p in out_doc.paragraphs]
+    assert "Programming Languages: Python, SQL, VBA" in lines
+    assert "Cloud & DevOps: Git, Linux, Docker" in lines
+    assert "Certifications: AWS Certified Cloud Practitioner" in lines
+
+    # PDF with category-aware placement
+    pdf = pymupdf.open()
+    pg = pdf.new_page()
+    y = 72
+    for line in STRUCTURED_RESUME:
+        pg.insert_text((40, y), line, fontsize=10, fontname="helv")
+        y += 18
+    pbuf = io.BytesIO(pdf.tobytes())
+    pdf.close()
+    r_pdf = client.post(
+        "/analyze",
+        data={"resume_file": (pbuf, "s.pdf"), "job_description": STRUCTURED_JD},
+        content_type="multipart/form-data",
+    )
+    tok_pdf = r_pdf.headers["Location"].rsplit("/", 1)[1]
+    html_pdf = client.get(r_pdf.headers["Location"]).get_data(as_text=True)
+    assert "Detected Skills layout" in html_pdf
+    assert "Certifications (protected)" in html_pdf
+    assert 'name="placement_VBA"' in html_pdf
+
+    dl_pdf = client.post(
+        f"/download/{tok_pdf}/resume",
+        data={"add": ["VBA", "Power BI", "Docker"], "skill_mode": "append", "placement_VBA": "group:0"},
+    )
+    assert dl_pdf.status_code == 200
+    res_pdf = pymupdf.open(stream=dl_pdf.data, filetype="pdf")
+    pdf_lines = [l.strip() for l in res_pdf[0].get_text(sort=True).splitlines() if l.strip()]
+    res_pdf.close()
+    cert_line = next(l for l in pdf_lines if l.startswith("Certifications:"))
+    prog_line = next(l for l in pdf_lines if l.startswith("Programming Languages:"))
+    bi_line = next(l for l in pdf_lines if l.startswith("BI & Analytics:"))
+    cloud_line = next(l for l in pdf_lines if l.startswith("Cloud & DevOps:"))
+    assert "VBA" not in cert_line
+    assert "VBA" in prog_line
+    assert "Power BI" in bi_line
+    assert "Docker" in cloud_line
+
+    # ATS-safe DOCX keeps Certifications separate & puts VBA in matching subheading
+    dl_ats = client.post(
+        f"/download/{tok_pdf}/ats-docx",
+        data={"add": ["VBA", "Power BI"], "skill_mode": "append", "placement_VBA": "group:0"},
+    )
+    ats_doc = docx.Document(io.BytesIO(dl_ats.data))
+    ats_lines = [p.text for p in ats_doc.paragraphs]
+    ats_cert = next(l for l in ats_lines if l.startswith("Certifications:"))
+    ats_prog = next(l for l in ats_lines if l.startswith("Programming Languages:"))
+    ats_bi = next(l for l in ats_lines if l.startswith("BI & Analytics:"))
+    assert "VBA" not in ats_cert
+    assert "VBA" in ats_prog
+    assert "Power BI" in ats_bi
+
+
+def test_pdf_and_ats_docx_preserve_exact_font_and_color(client):
+    from ats_core.export import _pdf_font_stem, _span_is_bold, extract_style_profile, tailor_pdf
+
+    assert _pdf_font_stem("ABCDEF+TimesNewRomanPS-BoldMT") == "timesnewroman"
+    assert _span_is_bold({"font": "Roboto-Bold", "flags": 0}) is True
+    assert _span_is_bold({"font": "Calibri-Regular", "flags": 0}) is False
+
+    navy = (0x1F / 255, 0x4E / 255, 0x79 / 255)   # #1F4E79
+    slate = (0x33 / 255, 0x41 / 255, 0x55 / 255)  # #334155
+    gray = (0x99 / 255, 0x99 / 255, 0x99 / 255)   # #999999 (trailing space!)
+
+    pdf = pymupdf.open()
+    pg = pdf.new_page()
+    pg.insert_text((40, 72), "Alex Rivera", fontsize=14, fontname="hebo", color=navy)
+    pg.insert_text((40, 96), "Experience", fontsize=11, fontname="hebo", color=navy)
+    pg.insert_text((40, 114), "- Built Python and SQL pipelines reducing monthly reporting time by forty percent", fontsize=10, fontname="helv", color=slate)
+    pg.insert_text((40, 128), "- Automated financial dashboards in Excel serving fifty stakeholders across global teams", fontsize=10, fontname="helv", color=slate)
+    pg.insert_text((40, 146), "Education", fontsize=11, fontname="hebo", color=navy)
+    pg.insert_text((40, 162), "Bachelor of Science in Finance and Analytics State University", fontsize=10, fontname="helv", color=slate)
+    pg.insert_text((40, 184), "Skills", fontsize=11, fontname="hebo", color=navy)
+    pg.insert_text((40, 202), "Programming Languages: ", fontsize=10, fontname="hebo", color=navy)
+    pg.insert_text((168, 202), "Python, SQL", fontsize=10, fontname="helv", color=slate)
+    pg.insert_text((226, 202), " ", fontsize=10, fontname="helv", color=gray)
+    pg.insert_text((40, 224), "Certifications: AWS Certified Cloud Practitioner", fontsize=10, fontname="helv", color=slate)
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    profile = extract_style_profile(pdf_bytes, ".pdf")
+    assert profile["body_color"].upper() == "#334155"
+    assert profile["heading_color"].upper() == "#1F4E79"
+    assert profile["accent_color"].upper() == "#1F4E79"
+
+    out_pdf, skipped = tailor_pdf(
+        pdf_bytes,
+        ["VBA"],
+        skill_mode="append",
+        placements={"VBA": "group:0"},
+    )
+    assert skipped == []
+    doc = pymupdf.open(stream=out_pdf, filetype="pdf")
+    vba_spans = [
+        span
+        for b in doc[0].get_text("dict")["blocks"]
+        for l in b.get("lines", [])
+        for span in l.get("spans", [])
+        if "VBA" in span["text"]
+    ]
+    assert vba_spans
+    vspan = vba_spans[0]
+    assert not (int(vspan["flags"]) & 16)
+    # Must match slate (#334155), NOT navy (#1F4E79) and NOT trailing-space gray (#999999).
+    vr, vg, vb = (vspan["color"] >> 16 & 255), (vspan["color"] >> 8 & 255), (vspan["color"] & 255)
+    assert (vr, vg, vb) == (0x33, 0x41, 0x55)
+    doc.close()
+
+    # Check ATS-safe DOCX inherits heading/body colors & font via /analyze -> /download/ats-docx.
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (io.BytesIO(pdf_bytes), "styled.pdf"), "job_description": STRUCTURED_JD},
+        content_type="multipart/form-data",
+    )
+    token = r.headers["Location"].rsplit("/", 1)[1]
+    html = client.get(r.headers["Location"]).get_data(as_text=True)
+    assert "Matched style:" in html
+    assert "#334155" in html
+
+    ats_resp = client.post(
+        f"/download/{token}/ats-docx",
+        data={"add": ["VBA"], "skill_mode": "append"},
+    )
+    assert ats_resp.status_code == 200
+    ats_doc = docx.Document(io.BytesIO(ats_resp.data))
+    assert str(ats_doc.styles["Normal"].font.color.rgb).upper() == "334155"
+    assert str(ats_doc.paragraphs[0].runs[0].font.color.rgb).upper() == "1F4E79"
+
+
+def test_docx_skips_whitespace_runs_when_matching_style(client):
+    from docx.shared import RGBColor
+
+    d = docx.Document()
+    for line in STRUCTURED_RESUME:
+        if line.startswith("Programming Languages:"):
+            p = d.add_paragraph()
+            r_lbl = p.add_run("Programming Languages: ")
+            r_lbl.bold = True
+            r_lbl.font.color.rgb = RGBColor(0x1F, 0x4E, 0x79)
+            r_val = p.add_run("Python, SQL")
+            r_val.font.name = "Georgia"
+            r_val.font.color.rgb = RGBColor(0x2E, 0x40, 0x53)
+            r_ws = p.add_run("   ")
+            r_ws.font.name = "Courier New"
+            r_ws.font.color.rgb = RGBColor(0xAA, 0xAA, 0xAA)
+        else:
+            d.add_paragraph(line)
+    buf = io.BytesIO()
+    d.save(buf)
+    buf.seek(0)
+
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (buf, "styled.docx"), "job_description": STRUCTURED_JD},
+        content_type="multipart/form-data",
+    )
+    token = r.headers["Location"].rsplit("/", 1)[1]
+    dl = client.post(
+        f"/download/{token}/resume",
+        data={"add": ["VBA"], "skill_mode": "append", "placement_VBA": "group:0"},
+    )
+    out = docx.Document(io.BytesIO(dl.data))
+    prog_p = next(p for p in out.paragraphs if p.text.startswith("Programming Languages:"))
+    added_run = prog_p.runs[-1]
+    assert "VBA" in added_run.text
+    assert added_run.font.name == "Georgia"
+    assert str(added_run.font.color.rgb).upper() == "2E4053"
+    assert added_run.bold is False
+
+
+def test_pdf_latex_serif_fallback_and_trailing_period_fix():
+    import pdfplumber
+    from ats_core.export import _standard_font_name, tailor_pdf
+
+    # LaTeX / Computer Modern / Latin Modern serif fonts and serifed flag must NEVER map to Helvetica.
+    assert _standard_font_name("cmr10", {"flags": 0}) == "tiro"
+    assert _standard_font_name("lmroman10regular", {"flags": 0}) == "tiro"
+    assert _standard_font_name("sfrm1000", {"flags": 0}) == "tiro"
+    assert _standard_font_name("unknowncustomfont", {"flags": 4}) == "tiro"  # TEXT_FONT_SERIFED
+    assert _standard_font_name("unknownmonofont", {"flags": 8}) == "cour"    # TEXT_FONT_MONOSPACED
+
+    # Reproduce: "Tools & Frameworks: Power BI (DAX), Excel, MySQL, PostgreSQL, Streamlit, Git, GitHub." + VBA
+    pdf = pymupdf.open()
+    pg = pdf.new_page()
+    pg.insert_text((40, 80), "Skills", fontsize=11, fontname="tibo")
+    pg.insert_text((40, 98), "Tools & Frameworks: ", fontsize=10, fontname="tibo")
+    pg.insert_text((140, 98), "Power BI (DAX), Excel, MySQL, PostgreSQL, Streamlit, Git, GitHub.", fontsize=10, fontname="tiro")
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    out_pdf, skipped = tailor_pdf(pdf_bytes, ["VBA"], skill_mode="append")
+    assert skipped == []
+
+    # Spatial text must read "GitHub, VBA." with NO ugly "., VBA".
+    extracted = pdfplumber.open(io.BytesIO(out_pdf)).pages[0].extract_text()
+    assert "GitHub., VBA" not in extracted
+    assert "GitHub, VBA." in extracted
+
+    # Inserted VBA span must stay serif (Times), never Helvetica.
+    doc = pymupdf.open(stream=out_pdf, filetype="pdf")
+    vba_spans = [
+        span
+        for b in doc[0].get_text("dict")["blocks"]
+        for l in b.get("lines", [])
+        for span in l.get("spans", [])
+        if "VBA" in span["text"]
+    ]
+    assert vba_spans
+    assert "helvetica" not in vba_spans[0]["font"].lower()
+    assert "times" in vba_spans[0]["font"].lower()
+    doc.close()
+
+
+def test_pdf_custom_ttf_survives_trailing_period_redactions(client):
+    from pathlib import Path
+    import pdfplumber
+    from ats_core.export import tailor_pdf
+
+    times_ttf = Path(r"C:\Windows\Fonts\times.ttf")
+    if not times_ttf.exists():
+        pytest.skip("Windows Times TTF not present")
+
+    pdf = pymupdf.open()
+    pg = pdf.new_page()
+    pg.insert_font(fontname="myserif", fontfile=str(times_ttf))
+    pg.insert_text((40, 80), "Skills", fontsize=11, fontname="myserif")
+    pg.insert_text((40, 98), "Tools & Frameworks: Git, GitHub.", fontsize=10, fontname="myserif")
+    pg.insert_text((40, 116), "Data & Analytics: Excel, SQL.", fontsize=10, fontname="myserif")
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    out_pdf, skipped = tailor_pdf(
+        pdf_bytes,
+        ["VBA", "Power BI"],
+        skill_mode="append",
+        placements={"VBA": "group:0", "Power BI": "group:1"},
+    )
+    assert skipped == []
+    text = pdfplumber.open(io.BytesIO(out_pdf)).pages[0].extract_text()
+    assert "GitHub, VBA." in text
+    assert "SQL, Power BI." in text
+    assert "., VBA" not in text
+
+    # Also verify fetch 404 returns JSON instead of HTML error page.
+    missing = client.post(
+        "/download/" + "0" * 32 + "/resume",
+        data={"add": ["VBA"]},
+        headers={"X-Requested-With": "fetch"},
+    )
+    assert missing.status_code == 404
+    assert "expired" in missing.get_json()["error"].lower()

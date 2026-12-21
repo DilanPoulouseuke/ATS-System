@@ -1,84 +1,95 @@
-"""Skill taxonomy: canonical name -> aliases. Matching is whole-word, mostly case-insensitive."""
+"""Skill taxonomy loaded from skills_data.json with optional role packs and custom skills."""
+import json
 import re
+from pathlib import Path
 
-HARD_SKILLS = {
-    # languages
-    "Python": ["python"], "Java": ["java"], "JavaScript": ["javascript", "js", "ecmascript"],
-    "TypeScript": ["typescript"], "C++": ["c++"], "C#": ["c#"],
-    "C": ["c language", "c programming", "ansi c"],
-    "Go": ["golang", "go lang", "go language"],
-    "Rust": ["rust"], "Kotlin": ["kotlin"], "Swift": ["swift"], "PHP": ["php"], "Ruby": ["ruby"],
-    "R": ["r language", "r programming", "rstudio"],
-    "Scala": ["scala"], "Bash": ["bash", "shell scripting"], "SQL": ["sql"],
-    # web
-    "HTML": ["html", "html5"], "CSS": ["css", "css3"], "Tailwind CSS": ["tailwind", "tailwindcss", "tailwind css"],
-    "React": ["react", "react.js", "reactjs"], "Next.js": ["next.js", "nextjs"],
-    "Angular": ["angular", "angularjs"], "Vue": ["vue", "vue.js"], "Svelte": ["svelte", "sveltekit"],
-    "Node.js": ["node.js", "nodejs", "node"], "Express.js": ["express.js", "expressjs"],
-    "Flask": ["flask"], "Django": ["django"], "FastAPI": ["fastapi"],
-    "Spring Boot": ["spring boot", "spring"], "Ruby on Rails": ["ruby on rails", "rails"],
-    "ASP.NET": ["asp.net", "dotnet", ".net core"],
-    "REST APIs": ["rest", "restful", "rest api", "rest apis"], "GraphQL": ["graphql"],
-    "gRPC": ["grpc"], "WebSockets": ["websocket", "websockets"], "OpenAPI": ["openapi", "swagger"],
-    "OAuth": ["oauth", "oauth2"], "JWT": ["jwt", "json web token"],
-    "SQLAlchemy": ["sqlalchemy"], "Prisma": ["prisma"],
-    # data / ml / ai
-    "Machine Learning": ["machine learning", "ml"], "Deep Learning": ["deep learning"],
-    "NLP": ["nlp", "natural language processing"], "Computer Vision": ["computer vision"],
-    "TensorFlow": ["tensorflow"], "PyTorch": ["pytorch"], "scikit-learn": ["scikit-learn", "sklearn"],
-    "XGBoost": ["xgboost"], "Pandas": ["pandas"], "NumPy": ["numpy"],
-    "Matplotlib": ["matplotlib"], "Seaborn": ["seaborn"],
-    "Data Analysis": ["data analysis", "data analytics"],
-    "Data Visualization": ["data visualization", "data visualisation"], "Tableau": ["tableau"],
-    "Power BI": ["power bi", "powerbi"], "Excel": ["excel"], "Spark": ["spark", "pyspark"],
-    "Hadoop": ["hadoop"], "Kafka": ["kafka", "apache kafka"], "Airflow": ["airflow", "apache airflow"],
-    "dbt": ["dbt"], "Snowflake": ["snowflake"], "BigQuery": ["bigquery"],
-    "Big Data": ["big data"], "ETL": ["etl", "elt"], "Statistics": ["statistics", "statistical"],
-    "LLMs": ["llm", "llms", "large language models"], "Generative AI": ["generative ai", "genai"],
-    "RAG": ["rag", "retrieval-augmented generation", "retrieval augmented generation"],
-    "Prompt Engineering": ["prompt engineering"], "LangChain": ["langchain"],
-    "Hugging Face": ["hugging face", "huggingface"], "MLOps": ["mlops"],
-    # databases
-    "PostgreSQL": ["postgresql", "postgres"], "MySQL": ["mysql"], "SQLite": ["sqlite"],
-    "SQL Server": ["sql server", "mssql"], "Oracle": ["oracle db", "oracle database"],
-    "MongoDB": ["mongodb", "mongo"], "Redis": ["redis"], "DynamoDB": ["dynamodb"],
-    "Cassandra": ["cassandra"], "NoSQL": ["nosql"], "Elasticsearch": ["elasticsearch"],
-    "Supabase": ["supabase"],
-    # cloud / devops
-    "AWS": ["aws", "amazon web services"], "Azure": ["azure"], "GCP": ["gcp", "google cloud"],
-    "AWS Lambda": ["aws lambda"], "S3": ["aws s3", "amazon s3"], "EKS": ["eks", "amazon eks"],
-    "Cloud Computing": ["cloud computing", "cloud"], "Docker": ["docker"], "Kubernetes": ["kubernetes", "k8s"],
-    "Terraform": ["terraform"], "Ansible": ["ansible"], "Serverless": ["serverless"],
-    "CI/CD": ["ci/cd", "cicd", "continuous integration", "continuous delivery"],
-    "Jenkins": ["jenkins"], "GitHub Actions": ["github actions"], "GitLab CI": ["gitlab ci"],
-    "Prometheus": ["prometheus"], "Grafana": ["grafana"], "Datadog": ["datadog"], "Nginx": ["nginx"],
-    "Linux": ["linux", "unix"], "Git": ["git", "github", "gitlab"],
-    "Microservices": ["microservices", "microservice"],
-    # practice / testing / tooling
-    "Agile": ["agile", "scrum", "kanban"], "SDLC": ["sdlc"],
-    "Unit Testing": ["unit testing", "pytest", "junit", "unit tests"],
-    "Playwright": ["playwright"], "Cypress": ["cypress"], "Selenium": ["selenium"],
-    "TDD": ["tdd", "test-driven development", "test driven development"],
-    "Postman": ["postman"], "Jira": ["jira"], "Confluence": ["confluence"], "Figma": ["figma"],
-    "Cybersecurity": ["cybersecurity", "information security", "infosec"],
-    "DevOps": ["devops"], "System Design": ["system design"], "Data Structures": ["data structures", "algorithms"],
+_DATA_PATH = Path(__file__).with_name("skills_data.json")
+_DATA = json.loads(_DATA_PATH.read_text(encoding="utf-8"))
+
+_CASE_SENSITIVE_NAMES = set(_DATA.get("case_sensitive_names", []))
+SOFT_SKILLS = dict(_DATA["soft_skills"])
+
+# Build full hard-skills dictionary including pack-specific extra skills.
+HARD_SKILLS = dict(_DATA["hard_skills"])
+PACKS = {}
+for _pack_key, _pack_cfg in _DATA.get("packs", {}).items():
+    for _name, _aliases in _pack_cfg.get("extra_skills", {}).items():
+        HARD_SKILLS.setdefault(_name, _aliases)
+    PACKS[_pack_key] = {
+        "label": _pack_cfg["label"],
+        "skills": [s for s in _pack_cfg["skills"] if s in HARD_SKILLS],
+    }
+
+AVAILABLE_PACKS = [("all", "All skills")] + [(k, v["label"]) for k, v in PACKS.items()]
+
+# Semantic categories for routing missing skills to the right Skills subheading.
+_SKILL_CATEGORY_MAP = {
+    # Programming & scripting languages
+    **{k: "languages" for k in (
+        "Python", "Java", "JavaScript", "TypeScript", "C++", "C#", "C", "Go", "Rust",
+        "Kotlin", "Swift", "PHP", "Ruby", "R", "Scala", "Bash", "SQL",
+    )},
+    # Spreadsheet / Office / BI crossover (e.g. VBA belongs with Excel/BI or Languages)
+    **{k: "office_data" for k in ("VBA", "Excel", "Power BI", "Tableau")},
+    # Web & frameworks
+    **{k: "web" for k in (
+        "HTML", "CSS", "Tailwind CSS", "React", "Next.js", "Angular", "Vue", "Svelte",
+        "Node.js", "Express.js", "Flask", "Django", "FastAPI", "Spring Boot",
+        "Ruby on Rails", "ASP.NET", "REST APIs", "GraphQL", "gRPC", "WebSockets",
+        "OpenAPI", "SQLAlchemy", "Prisma",
+    )},
+    # Data / AI / ML
+    **{k: "data" for k in (
+        "Machine Learning", "Deep Learning", "NLP", "Computer Vision", "TensorFlow",
+        "PyTorch", "scikit-learn", "XGBoost", "Pandas", "NumPy", "Matplotlib",
+        "Seaborn", "Data Analysis", "Data Visualization", "Spark", "Hadoop", "Kafka",
+        "Airflow", "dbt", "Snowflake", "BigQuery", "Big Data", "ETL", "Statistics",
+        "LLMs", "Generative AI", "RAG", "Prompt Engineering", "LangChain",
+        "Hugging Face", "MLOps", "Data Structures",
+    )},
+    # Databases
+    **{k: "databases" for k in (
+        "PostgreSQL", "MySQL", "SQLite", "SQL Server", "Oracle", "MongoDB", "Redis",
+        "DynamoDB", "Cassandra", "NoSQL", "Elasticsearch", "Supabase",
+    )},
+    # Cloud / DevOps
+    **{k: "cloud" for k in (
+        "AWS", "Azure", "GCP", "AWS Lambda", "S3", "EKS", "Cloud Computing", "Docker",
+        "Kubernetes", "Terraform", "Ansible", "Serverless", "CI/CD", "Jenkins",
+        "GitHub Actions", "GitLab CI", "Prometheus", "Grafana", "Datadog", "Nginx",
+        "Linux", "Git", "Microservices", "DevOps", "System Design",
+    )},
+    # Testing / QA
+    **{k: "testing" for k in (
+        "Unit Testing", "Playwright", "Cypress", "Selenium", "TDD", "Postman",
+    )},
+    # Security
+    **{k: "security" for k in ("Cybersecurity", "OAuth", "JWT")},
+    # Finance & ERP
+    **{k: "finance" for k in (
+        "Financial Modeling", "FP&A", "GAAP", "Forecasting", "Valuation",
+        "SAP", "QuickBooks", "NetSuite", "Audit",
+    )},
+    # Product & Agile
+    **{k: "product" for k in (
+        "Product Strategy", "Roadmapping", "PRD", "User Research", "A/B Testing",
+        "OKRs", "KPIs", "Go-to-Market", "Product Analytics", "Wireframing",
+        "Backlog Management", "Agile", "SDLC",
+    )},
+    # Marketing & CRM
+    **{k: "marketing" for k in (
+        "SEO", "SEM", "Google Analytics", "HubSpot", "Salesforce", "Email Marketing",
+        "Content Marketing", "Social Media", "CRM", "Conversion Optimization",
+        "Marketing Automation",
+    )},
+    # Tools
+    **{k: "tools" for k in ("Jira", "Confluence", "Figma")},
 }
 
-# Short names that collide with common lowercase words (e.g. "go", "c", "r").
-_CASE_SENSITIVE_NAMES = {"C", "Go", "R"}
 
-SOFT_SKILLS = {
-    "Communication": ["communication", "communicate", "communicator"],
-    "Teamwork": ["teamwork", "team player", "collaboration", "collaborate", "collaborative"],
-    "Leadership": ["leadership", "led", "mentoring", "mentor", "team lead", "tech lead"],
-    "Problem Solving": ["problem solving", "problem-solving", "troubleshooting", "analytical"],
-    "Adaptability": ["adaptability", "adaptable", "fast-paced", "adapt quickly", "ambiguity"],
-    "Time Management": ["time management", "prioritization", "prioritisation", "deadlines"],
-    "Critical Thinking": ["critical thinking"],
-    "Creativity": ["creativity", "creative", "innovative", "innovation"],
-    "Ownership": ["ownership", "self-starter", "proactive", "initiative"],
-    "Stakeholder Management": ["stakeholder", "stakeholders", "cross-functional"],
-}
+def get_skill_categories() -> dict[str, str]:
+    """Return canonical skill -> category role mapping."""
+    return dict(_SKILL_CATEGORY_MAP)
 
 
 def _pattern(alias: str, case_sensitive: bool = False) -> re.Pattern:
@@ -111,9 +122,55 @@ _HARD = _compile(HARD_SKILLS)
 _SOFT = _compile(SOFT_SKILLS)
 
 
-def find_skills(text: str, kind: str = "hard") -> set:
-    table = _HARD if kind == "hard" else _SOFT
-    return {name for name, pats in table.items() if any(p.search(text) for p in pats)}
+def parse_custom_skills(raw: str | None) -> list[str]:
+    """Parse comma- or newline-separated custom skills, deduplicated while preserving case."""
+    if not raw:
+        return []
+    seen, out = set(), []
+    for part in re.split(r"[,;\n]+", raw):
+        clean = part.strip()
+        if not clean or len(clean) > 60:
+            continue
+        key = clean.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(clean)
+        if len(out) >= 30:
+            break
+    return out
+
+
+def skill_patterns_for(names) -> dict[str, list[re.Pattern]]:
+    """Return compiled regex patterns for a list of canonical or custom skill names."""
+    out = {}
+    for name in names:
+        if name in _HARD:
+            out[name] = _HARD[name]
+        elif name in _SOFT:
+            out[name] = _SOFT[name]
+        else:
+            out[name] = [_pattern(name, case_sensitive=name in _CASE_SENSITIVE_NAMES)]
+    return out
+
+
+def get_pack_names(pack: str = "all") -> set[str]:
+    if not pack or pack == "all" or pack not in PACKS:
+        return set(_HARD.keys())
+    return set(PACKS[pack]["skills"])
+
+
+def find_skills(text: str, kind: str = "hard", pack: str = "all", custom_skills=None) -> set:
+    if kind == "soft":
+        table = _SOFT
+        return {name for name, pats in table.items() if any(p.search(text) for p in pats)}
+
+    allowed = get_pack_names(pack)
+    found = {name for name in allowed if any(p.search(text) for p in _HARD[name])}
+    for custom in (custom_skills or ()):
+        clean = custom.strip()
+        if clean and _pattern(clean).search(text):
+            found.add(clean)
+    return found
 
 
 def skill_words() -> set:

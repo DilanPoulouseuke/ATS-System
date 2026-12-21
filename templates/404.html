@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Analysis Expired - ATS Resume Analyzer{% endblock %}
+{% block content %}
+<section class="card empty-state">
+  <h1>Analysis not found or expired</h1>
+  <p class="muted">Uploaded resumes and analysis reports are automatically deleted after 1 hour for your privacy.</p>
+  <a class="btn inline-btn" href="{{ url_for('index') }}">Start a new analysis</a>
+</section>
+{% endblock %}

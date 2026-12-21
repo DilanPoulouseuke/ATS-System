@@ -1,25 +1,29 @@
 # ATS Resume Analyzer
 
-Upload a resume (`PDF`/`DOCX`/`TXT`) + paste a job description to get a transparent 0-100 score, gap analysis, and ATS layout checks. Download your resume in its original format with your chosen bullet rewrites and verified technical skills inserted into the existing Skills section. Job-description keywords and soft skills remain feedback unless supported by real experience.
-
-PDF edits stay on the original page and match the source font; individual bullet rewrites that don't fit safely are skipped instead of breaking the layout, and font/space issues in the Skills section are reported clearly. Fully offline: no API keys, no external calls.
+Upload a resume (`PDF`/`DOCX`/`TXT`) + paste a job description to get a transparent 0-100 score, gap analysis, JD keyword highlighting, and ATS layout checks. Download your tailored resume in its original format, or export a clean single-column **ATS-safe DOCX** fallback for complex PDFs. Fully offline: no API keys, no external calls.
 
 ## Run
     pip install -r requirements.txt
     SECRET_KEY=change-me python app.py        # or: gunicorn app:app
     pip install -r requirements-dev.txt && python -m pytest -v
 
+### Docker
+    docker build -t ats-analyzer .
+    docker run -p 5000:5000 -e SECRET_KEY=change-me ats-analyzer
+
 ## Score (100 pts)
 Hard skills 35 · JD keyword coverage 25 · text similarity 10 · sections 10 · formatting/contact 10 · soft skills 5 · writing quality 5.
-Checks that don't apply to a given JD are dropped and the weights re-normalised. Experience years, degree match, and PDF/DOCX layout checks appear as non-penalising insights.
+Checks that don't apply to a given JD are dropped and the weights re-normalised. Experience years, degree match, Skills-only flags, and PDF/DOCX layout checks appear as non-penalising insights.
 
 ## Features
-- Drag-and-drop upload with live JD word-count check
-- Projected score preview when selecting missing technical skills
-- Toggleable bullet rewrites applied consistently across PDF, DOCX, and TXT exports
-- Dark mode toggle (saved locally) and print-friendly summary report
+- **Seamless tailoring workflow**: draft JD preservation, client-side validation, inline PDF skip/error notices, and friendly expired-link pages
+- **PDF pre-flight checks**: per-bullet editability badges before download, multi-span prefix handling, and tinted-background color matching
+- **ATS-safe DOCX fallback**: generates a single-column, zero-table `.docx` from extracted resume sections
+- **Exact server-side re-scoring**: live before/after score preview and one-click *Re-analyze edits* comparison report
+- **Editable JSON taxonomy**: role skill packs (`software`, `data`, `product`, `marketing`, `finance`) in `ats_core/skills_data.json` plus custom skills per analysis
+- **JD keyword highlighter**: XSS-safe inline highlighting of matched vs missing skills and keywords
+- **Local history, dark mode & print view**: stored strictly in the browser
+- **Offline JSON API**: `GET /api/skills`, `POST /api/analyze`, `POST /api/tailor/<token>`
 
-## Layout
-`app.py` routes · `ats_core/skills.py` taxonomy (edit to add skills) · `scoring.py` · `suggestions.py` · `export.py` · `extract.py`
-
-Uploads are parsed from a temp file that is deleted immediately. The original file and analysis results are retained temporarily for downloads and deleted after 1 hour.
+## Security & Privacy
+Uploads are parsed from a temp file that is deleted immediately. Source files and analysis results are retained in `RESULT_DIR` for 1 hour and automatically purged. CSRF protection and security headers (`CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`) are enabled by default.

@@ -5,7 +5,7 @@ from collections import Counter
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-from .skills import find_skills, skill_phrases, skill_words
+from .skills import find_skills, parse_custom_skills, skill_patterns_for, skill_phrases, skill_words
 
 # JD filler that survives stop-word removal but says nothing about fit.
 BOILERPLATE = {
@@ -126,6 +126,82 @@ def detect_sections(text: str) -> dict:
     return heads
 
 
+_EXTRA_BOUNDARY_HEADINGS = {
+    "certifications", "achievements", "awards", "languages", "interests",
+    "publications", "volunteer", "volunteering", "references",
+}
+
+
+def extract_sections(text: str) -> dict[str, str]:
+    """Split resume text into recognized sections keyed by canonical section name."""
+    sections: dict[str, list[str]] = {"header": []}
+    current = "header"
+    for line in text.splitlines():
+        norm = line.strip().lower().rstrip(":")
+        matched = None
+        if norm and len(norm) < 40:
+            for key, aliases in SECTION_ALIASES.items():
+                if norm in aliases or any(norm == a or norm.startswith(a + ":") for a in aliases):
+                    matched = key
+                    break
+            if matched is None and norm in _EXTRA_BOUNDARY_HEADINGS:
+                matched = "other"
+        if matched is not None:
+            current = matched
+            sections.setdefault(current, [])
+            continue
+        sections.setdefault(current, []).append(line)
+    return {k: "\n".join(v).strip() for k, v in sections.items()}
+
+
+def highlight_jd(job_text: str, found_skills, missing_skills, found_kw, missing_kw) -> list[dict]:
+    """Build XSS-safe highlighted segments for the job description text."""
+    if not job_text:
+        return []
+    spans: list[tuple[int, int, str]] = []
+
+    def _add_matches(patterns, status: str):
+        for pat in patterns:
+            for m in pat.finditer(job_text):
+                if m.start() < m.end():
+                    spans.append((m.start(), m.end(), status))
+
+    found_pats = [p for pats in skill_patterns_for(found_skills).values() for p in pats]
+    missing_pats = [p for pats in skill_patterns_for(missing_skills).values() for p in pats]
+    _add_matches(missing_pats, "bad")
+    _add_matches(found_pats, "ok")
+
+    def _kw_pattern(term: str) -> re.Pattern:
+        parts = [re.escape(w) for w in term.split()]
+        if len(parts) == 1:
+            return re.compile(r"(?<![A-Za-z0-9+#])" + parts[0] + r"(?:s|es|ed|ing)?(?![A-Za-z0-9+#])", re.I)
+        return re.compile(r"(?<![A-Za-z0-9+#])" + r"\s+".join(parts) + r"(?:s|es|ed|ing)?(?![A-Za-z0-9+#])", re.I)
+
+    _add_matches([_kw_pattern(k) for k in missing_kw], "bad")
+    _add_matches([_kw_pattern(k) for k in found_kw], "ok")
+
+    # Prefer longer spans and "ok" on ties to avoid splitting a matched phrase.
+    spans.sort(key=lambda item: (item[0], -(item[1] - item[0]), 0 if item[2] == "ok" else 1))
+    merged = []
+    cursor = 0
+    for start, end, status in spans:
+        if start < cursor:
+            continue
+        merged.append((start, end, status))
+        cursor = end
+
+    segments = []
+    pos = 0
+    for start, end, status in merged:
+        if start > pos:
+            segments.append({"text": job_text[pos:start], "status": None})
+        segments.append({"text": job_text[start:end], "status": status})
+        pos = end
+    if pos < len(job_text):
+        segments.append({"text": job_text[pos:], "status": None})
+    return segments
+
+
 def _extract_degree(text: str):
     for rank, label, rx in _DEGREE_LEVELS:
         if rx.search(text):
@@ -174,20 +250,65 @@ def _education_check(resume_text: str, job_text: str) -> dict:
     return {"required": jd_label, "found": rs_label, "met": met}
 
 
-def score(resume_text: str, job_text: str, contact: dict, writing: dict, layout: dict | None = None) -> dict:
-    jd_hard, rs_hard = find_skills(job_text, "hard"), find_skills(resume_text, "hard")
+def score(
+    resume_text: str,
+    job_text: str,
+    contact: dict,
+    writing: dict,
+    layout: dict | None = None,
+    skill_pack: str = "all",
+    custom_skills=None,
+) -> dict:
+    custom_list = (
+        parse_custom_skills(custom_skills)
+        if isinstance(custom_skills, str)
+        else parse_custom_skills(",".join(custom_skills or ()))
+    )
+    jd_hard = find_skills(job_text, "hard", pack=skill_pack, custom_skills=custom_list)
+    rs_hard = find_skills(resume_text, "hard", pack=skill_pack, custom_skills=custom_list)
     jd_soft, rs_soft = find_skills(job_text, "soft"), find_skills(resume_text, "soft")
     found_kw, missing_kw = keyword_coverage(resume_text, job_text)
     sim = similarity(resume_text, job_text)
     sections = detect_sections(resume_text)
+    section_bodies = extract_sections(resume_text)
     words = len(resume_text.split())
     exp_check = _experience_check(resume_text, job_text)
     edu_check = _education_check(resume_text, job_text)
     layout_warnings = list((layout or {}).get("warnings", []))
 
+    hard_found = sorted(jd_hard & rs_hard)
+    hard_missing = sorted(jd_hard - rs_hard)
+
+    # Context-weighted evidence: distinguish skills proven in Experience/Projects vs Skills-only.
+    evidence_text = "\n".join(
+        section_bodies.get(name, "") for name in ("experience", "projects")
+    ).strip()
+    if not evidence_text:
+        evidence_text = section_bodies.get("summary", "")
+    skills_text = section_bodies.get("skills", "")
+    evidence_pats = skill_patterns_for(hard_found)
+    hard_demonstrated = []
+    hard_skills_only = []
+    if evidence_text or skills_text:
+        for name in hard_found:
+            pats = evidence_pats[name]
+            in_evidence = any(p.search(evidence_text) for p in pats) if evidence_text else False
+            in_skills = any(p.search(skills_text) for p in pats) if skills_text else False
+            if in_evidence:
+                hard_demonstrated.append(name)
+            elif in_skills:
+                hard_skills_only.append(name)
+            else:
+                hard_demonstrated.append(name)
+    else:
+        hard_demonstrated = list(hard_found)
+
+    custom_found = sorted(s for s in custom_list if s in rs_hard)
+    custom_missing = sorted(s for s in custom_list if s not in rs_hard)
+
     parts = {}  # name -> (fraction 0..1 or None if not applicable, detail)
-    parts["Hard skills"] = (len(jd_hard & rs_hard) / len(jd_hard) if jd_hard else None,
-                            f"{len(jd_hard & rs_hard)} of {len(jd_hard)} required tech skills found")
+    parts["Hard skills"] = (len(hard_found) / len(jd_hard) if jd_hard else None,
+                            f"{len(hard_found)} of {len(jd_hard)} required tech skills found")
     total_kw = len(found_kw) + len(missing_kw)
     parts["Keyword coverage"] = (len(found_kw) / total_kw if total_kw >= 5 else None,
                                  f"{len(found_kw)} of {total_kw} top job-description terms found")
@@ -222,8 +343,11 @@ def score(resume_text: str, job_text: str, contact: dict, writing: dict, layout:
         "total": total,
         "band": ("Strong match" if total >= 75 else "Decent match - tailor it" if total >= 55 else "Weak match - needs work"),
         "breakdown": breakdown,
-        "hard_found": sorted(jd_hard & rs_hard), "hard_missing": sorted(jd_hard - rs_hard),
+        "hard_found": hard_found, "hard_missing": hard_missing,
+        "hard_demonstrated": hard_demonstrated, "hard_skills_only": hard_skills_only,
         "soft_found": sorted(jd_soft & rs_soft), "soft_missing": sorted(jd_soft - rs_soft),
+        "custom_found": custom_found, "custom_missing": custom_missing,
+        "skill_pack": skill_pack or "all",
         "kw_found": found_kw, "kw_missing": missing_kw,
         "sections": sections, "words": words,
         "experience_check": exp_check,

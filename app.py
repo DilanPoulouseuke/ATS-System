@@ -1,34 +1,124 @@
-import json
+import hmac
 import io
+import json
 import mimetypes
 import os
 import re
+import secrets
 import tempfile
 import time
 import uuid
 from pathlib import Path
 
-from flask import Flask, abort, flash, redirect, render_template, request, send_file, url_for
+from flask import (
+    Flask,
+    abort,
+    flash,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    send_file,
+    session,
+    url_for,
+)
 from werkzeug.utils import secure_filename
 
-from ats_core.export import add_skills_to_docx, add_skills_to_text, tailor_pdf
+from ats_core.export import (
+    add_skills_to_docx,
+    add_skills_to_text,
+    extract_style_profile,
+    generate_ats_docx,
+    preflight_pdf,
+    tailor_pdf,
+)
 from ats_core.extract import ALLOWED_EXTENSIONS, contact_info, extract_text, inspect_layout
-from ats_core.scoring import score
+from ats_core.scoring import extract_sections, highlight_jd, score
+from ats_core.skills import AVAILABLE_PACKS, PACKS, parse_custom_skills
+from ats_core.structure import parse_resume_structure, plan_skill_placements
 from ats_core.suggestions import analyze_writing, build_tips
 
 app = Flask(__name__)
-# Set SECRET_KEY in the environment for production; the random fallback only affects flash messages.
-app.secret_key = os.environ.get("SECRET_KEY") or os.urandom(32)
-app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # 5 MB uploads
 RESULT_DIR = Path(os.environ.get("RESULT_DIR", Path(tempfile.gettempdir()) / "ats_results"))
 RESULT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _load_or_create_secret_key() -> str:
+    env_key = os.environ.get("SECRET_KEY")
+    if env_key:
+        return env_key
+    # Persist a local dev key so Flask auto-reloads don't invalidate open tabs' CSRF tokens.
+    key_file = RESULT_DIR / ".secret_key"
+    try:
+        if key_file.exists():
+            saved = key_file.read_text(encoding="utf-8").strip()
+            if len(saved) >= 32:
+                return saved
+        generated = secrets.token_hex(32)
+        key_file.write_text(generated, encoding="utf-8")
+        return generated
+    except OSError:
+        return secrets.token_hex(32)
+
+
+app.secret_key = _load_or_create_secret_key()
+app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # 5 MB uploads
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["CSRF_ENABLED"] = os.environ.get("CSRF_ENABLED", "1") != "0"
+
 RESULT_TTL = 60 * 60  # analysis results and source resumes expire after an hour
 TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
+VALID_PACK_KEYS = {key for key, _ in AVAILABLE_PACKS}
+
+
+def _get_csrf_token() -> str:
+    token = session.get("_csrf_token")
+    if not token:
+        token = secrets.token_hex(16)
+        session["_csrf_token"] = token
+    return token
+
+
+@app.context_processor
+def _inject_globals():
+    return {"csrf_token": _get_csrf_token, "skill_packs": AVAILABLE_PACKS}
+
+
+def _verify_csrf() -> None:
+    if not app.config.get("CSRF_ENABLED", True):
+        return
+    if app.config.get("TESTING") and not app.config.get("FORCE_CSRF_IN_TESTS"):
+        return
+    expected = session.get("_csrf_token", "")
+    supplied = (
+        request.form.get("csrf_token")
+        or request.headers.get("X-CSRF-Token")
+        or ""
+    )
+    if not expected or not hmac.compare_digest(expected, supplied):
+        abort(400, description="Invalid or missing CSRF token. Please refresh the page and try again.")
+
+
+@app.after_request
+def _security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "object-src 'none'; base-uri 'self'; form-action 'self'",
+    )
+    return response
 
 
 def _purge_old():
     now = time.time()
     for f in RESULT_DIR.glob("*"):
+        if f.name == ".secret_key":
+            continue
         try:
             if now - f.stat().st_mtime > RESULT_TTL:
                 f.unlink(missing_ok=True)
@@ -45,6 +135,167 @@ def _load(token):
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+def _clean_pack(raw: str | None) -> str:
+    value = (raw or "all").strip().lower()
+    return value if value in VALID_PACK_KEYS else "all"
+
+
+def _selected_options(d: dict, form_or_data):
+    r = d["result"]
+    allowed_hard = set(r.get("hard_missing", []))
+    allowed_custom = set(r.get("custom_missing", []))
+    allowed = allowed_hard | allowed_custom
+    if hasattr(form_or_data, "getlist"):
+        raw_add = form_or_data.getlist("add")
+        has_rewrite_controls = form_or_data.get("has_rewrite_controls") == "1"
+        raw_rewrites = form_or_data.getlist("rewrite")
+        raw_mode = form_or_data.get("skill_mode")
+        raw_placements = {
+            k[len("placement_"):]: v
+            for k, v in form_or_data.items()
+            if k.startswith("placement_") and v
+        }
+    else:
+        raw_add = list(form_or_data.get("add") or [])
+        has_rewrite_controls = "rewrite" in form_or_data
+        raw_rewrites = [str(x) for x in (form_or_data.get("rewrite") or [])]
+        raw_mode = form_or_data.get("skill_mode")
+        raw_placements = dict(form_or_data.get("placements") or {})
+
+    skill_mode = raw_mode if raw_mode in ("append", "label") else "label"
+    chosen = [x for x in raw_add if x in allowed]
+    placements = {s: tgt for s, tgt in raw_placements.items() if s in allowed}
+    all_rewrites = d["writing"].get("rewrites", [])
+    if has_rewrite_controls:
+        selected_indices = {int(i) for i in raw_rewrites if str(i).isdigit()}
+        selected_rewrites = [pair for i, pair in enumerate(all_rewrites) if i in selected_indices]
+    else:
+        selected_rewrites = all_rewrites
+    return chosen, selected_rewrites, skill_mode, (placements or None)
+
+
+def _save_analysis(
+    source_bytes: bytes,
+    resume_text: str,
+    ext: str,
+    job_text: str,
+    layout: dict,
+    skill_pack: str = "all",
+    custom_skills_raw: str = "",
+    filename: str = "",
+    previous_score: int | None = None,
+    previous_token: str | None = None,
+):
+    custom_list = parse_custom_skills(custom_skills_raw)
+    contact = contact_info(resume_text)
+    writing = analyze_writing(resume_text)
+    result = score(
+        resume_text,
+        job_text,
+        contact,
+        writing,
+        layout=layout,
+        skill_pack=skill_pack,
+        custom_skills=custom_list,
+    )
+    result["tips"] = build_tips(result, contact, writing)
+    result["no_metric_examples"] = writing["no_metric_examples"]
+
+    pdf_preflight = None
+    if ext == ".pdf":
+        probe = result.get("hard_missing", [])[:1]
+        pdf_preflight = preflight_pdf(
+            source_bytes,
+            rewrites=writing.get("rewrites", []),
+            sample_skills=probe,
+            skill_mode="append",
+        )
+        label_pf = preflight_pdf(source_bytes, rewrites=(), sample_skills=probe, skill_mode="label")
+        pdf_preflight["modes"] = {
+            "append": {"editable": pdf_preflight["skills_editable"], "reason": pdf_preflight["skills_reason"]},
+            "label": {"editable": label_pf["skills_editable"], "reason": label_pf["skills_reason"]},
+        }
+
+    structure = parse_resume_structure(resume_text)
+    style_profile = extract_style_profile(source_bytes, ext)
+    missing_all = list(dict.fromkeys(result.get("hard_missing", []) + result.get("custom_missing", [])))
+    skill_placements = plan_skill_placements(structure, missing_all)
+
+    _purge_old()
+    token = uuid.uuid4().hex
+    payload = {
+        "result": result,
+        "contact": contact,
+        "writing": writing,
+        "resume_text": resume_text,
+        "job_text": job_text,
+        "file_ext": ext,
+        "filename": filename or f"resume{ext}",
+        "layout": layout,
+        "pdf_preflight": pdf_preflight,
+        "structure": structure,
+        "style_profile": style_profile,
+        "skill_placements": skill_placements,
+        "skill_pack": skill_pack,
+        "custom_skills": custom_list,
+        "previous_score": previous_score,
+        "previous_token": previous_token,
+    }
+    (RESULT_DIR / f"{token}.source{ext}").write_bytes(source_bytes)
+    (RESULT_DIR / f"{token}.json").write_text(json.dumps(payload), encoding="utf-8")
+    return token, payload
+
+
+def _parse_upload(file_storage):
+    if not file_storage or not file_storage.filename:
+        return None, "Please choose a resume file."
+    safe_name = secure_filename(file_storage.filename)
+    ext = os.path.splitext(safe_name)[1].lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        return None, "Unsupported file type. Upload a PDF, DOCX or TXT resume."
+
+    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
+        file_storage.save(tmp.name)
+    try:
+        resume_text = extract_text(tmp.name, ext)
+        layout = inspect_layout(tmp.name, ext)
+        source_bytes = Path(tmp.name).read_bytes()
+    except Exception:
+        app.logger.exception("resume parse failed")
+        return None, "Could not read that file. Try exporting it again or upload a DOCX."
+    finally:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
+
+    if len(resume_text.split()) < 30:
+        return None, (
+            "Almost no text was found. If your resume is a scanned image, ATS systems "
+            "can't read it either. Use a text-based PDF or DOCX."
+        )
+    return (source_bytes, resume_text, ext, layout, safe_name), None
+
+
+def _build_tailored_bytes(
+    d: dict,
+    source: bytes,
+    chosen: list[str],
+    selected_rewrites,
+    skill_mode: str = "label",
+    placements: dict | None = None,
+):
+    ext = d["file_ext"]
+    skipped_bullets = []
+    if ext == ".docx":
+        tailored = add_skills_to_docx(source, chosen, rewrites=selected_rewrites, skill_mode=skill_mode, placements=placements)
+    elif ext == ".pdf":
+        tailored, skipped_bullets = tailor_pdf(
+            source, chosen, rewrites=selected_rewrites, strict_bullets=False, skill_mode=skill_mode, placements=placements
+        )
+    else:
+        tailored = add_skills_to_text(source, chosen, rewrites=selected_rewrites, skill_mode=skill_mode, placements=placements)
+    return tailored, skipped_bullets
+
+
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -52,93 +303,319 @@ def index():
 
 @app.post("/analyze")
 def analyze():
+    _verify_csrf()
     f = request.files.get("resume_file")
     job_text = (request.form.get("job_description") or "").strip()
-    if not f or not f.filename:
-        flash("Please choose a resume file.")
-        return redirect(url_for("index"))
-    ext = os.path.splitext(secure_filename(f.filename))[1].lower()
-    if ext not in ALLOWED_EXTENSIONS:
-        flash("Unsupported file type. Upload a PDF, DOCX or TXT resume.")
-        return redirect(url_for("index"))
+    skill_pack = _clean_pack(request.form.get("skill_pack"))
+    custom_skills_raw = request.form.get("custom_skills") or ""
+
     if len(job_text.split()) < 20:
         flash("Paste the full job description (at least a few sentences).")
         return redirect(url_for("index"))
 
-    # Parse from a temporary file; retain a separate source copy for the short-lived download.
-    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
-        f.save(tmp.name)
-    try:
-        resume_text = extract_text(tmp.name, ext)
-        layout = inspect_layout(tmp.name, ext)
-        source_bytes = Path(tmp.name).read_bytes()
-    except Exception:
-        app.logger.exception("resume parse failed")
-        flash("Could not read that file. Try exporting it again or upload a DOCX.")
+    parsed, error = _parse_upload(f)
+    if error:
+        flash(error)
         return redirect(url_for("index"))
-    finally:
-        os.unlink(tmp.name)
+    source_bytes, resume_text, ext, layout, safe_name = parsed
 
-    if len(resume_text.split()) < 30:
-        flash("Almost no text was found. If your resume is a scanned image, ATS systems can't read it either. Use a text-based PDF or DOCX.")
-        return redirect(url_for("index"))
-
-    contact = contact_info(resume_text)
-    writing = analyze_writing(resume_text)
-    result = score(resume_text, job_text, contact, writing, layout=layout)
-    result["tips"] = build_tips(result, contact, writing)
-    result["no_metric_examples"] = writing["no_metric_examples"]
-
-    _purge_old()
-    token = uuid.uuid4().hex
-    payload = {
-        "result": result, "contact": contact, "writing": writing,
-        "resume_text": resume_text, "file_ext": ext, "layout": layout,
-    }
-    (RESULT_DIR / f"{token}.source{ext}").write_bytes(source_bytes)
-    (RESULT_DIR / f"{token}.json").write_text(json.dumps(payload), encoding="utf-8")
+    token, _ = _save_analysis(
+        source_bytes=source_bytes,
+        resume_text=resume_text,
+        ext=ext,
+        job_text=job_text,
+        layout=layout,
+        skill_pack=skill_pack,
+        custom_skills_raw=custom_skills_raw,
+        filename=safe_name,
+    )
     return redirect(url_for("results", token=token))
 
 
 @app.route("/results/<token>")
 def results(token):
     d = _load(token)
+    r = d["result"]
+    job_text = d.get("job_text", "")
+    jd_segments = highlight_jd(
+        job_text,
+        r.get("hard_found", []) + r.get("soft_found", []),
+        r.get("hard_missing", []) + r.get("soft_missing", []),
+        r.get("kw_found", []),
+        r.get("kw_missing", []),
+    ) if job_text else []
+    pack_label = dict(AVAILABLE_PACKS).get(d.get("skill_pack", "all"), "All skills")
+    structure = d.get("structure") or parse_resume_structure(d.get("resume_text", ""))
+    missing_all = list(dict.fromkeys(r.get("hard_missing", []) + r.get("custom_missing", [])))
+    skill_placements = d.get("skill_placements") or plan_skill_placements(structure, missing_all)
+    placement_map = {item["skill"]: item for item in skill_placements}
+    skills_body = extract_sections(d.get("resume_text", "")).get("skills", "")
+    skills_tail = next((l.strip() for l in reversed(skills_body.splitlines()) if l.strip()), "")
+    if len(skills_tail) > 64:
+        skills_tail = "…" + skills_tail[-61:]
     return render_template(
-        "results.html", token=token, r=d["result"], contact=d["contact"],
-        w=d["writing"], file_ext=d["file_ext"],
+        "results.html",
+        token=token,
+        r=r,
+        contact=d["contact"],
+        w=d["writing"],
+        file_ext=d["file_ext"],
+        filename=d.get("filename", f"resume{d['file_ext']}"),
+        pdf_preflight=d.get("pdf_preflight"),
+        jd_segments=jd_segments,
+        pack_label=pack_label,
+        skills_tail=skills_tail,
+        structure=structure,
+        style_profile=d.get("style_profile"),
+        placement_map=placement_map,
+        previous_score=d.get("previous_score"),
+        previous_token=d.get("previous_token"),
     )
 
 
-@app.route("/download/<token>/resume", methods=["GET", "POST"])
-def download_resume(token):
+@app.post("/results/<token>/preview")
+def preview_score(token):
+    """Compute an exact server-side before/after re-score for checked skills & rewrites."""
+    _verify_csrf()
     d = _load(token)
-    r = d["result"]
-    allowed = set(r["hard_missing"])
-    chosen = [x for x in request.form.getlist("add") if x in allowed]
-    all_rewrites = d["writing"].get("rewrites", [])
-    if request.method == "POST" and request.form.get("has_rewrite_controls") == "1":
-        selected_indices = {int(i) for i in request.form.getlist("rewrite") if i.isdigit()}
-        selected_rewrites = [pair for i, pair in enumerate(all_rewrites) if i in selected_indices]
-    else:
-        selected_rewrites = all_rewrites
+    job_text = d.get("job_text", "")
+    if not job_text:
+        return jsonify({"error": "Job description is unavailable for this analysis."}), 400
+
+    chosen, selected_rewrites, skill_mode, placements = _selected_options(d, request.form)
+    tailored_bytes = add_skills_to_text(
+        d["resume_text"].encode("utf-8"),
+        chosen,
+        rewrites=selected_rewrites,
+        skill_mode=skill_mode,
+        placements=placements,
+    )
+    tailored_text = tailored_bytes.decode("utf-8", errors="replace")
+    contact = contact_info(tailored_text)
+    writing = analyze_writing(tailored_text)
+    updated = score(
+        tailored_text,
+        job_text,
+        contact,
+        writing,
+        layout=d.get("layout"),
+        skill_pack=d.get("skill_pack", "all"),
+        custom_skills=d.get("custom_skills", []),
+    )
+    base_total = d["result"]["total"]
+    return jsonify({
+        "base_total": base_total,
+        "total": updated["total"],
+        "delta": updated["total"] - base_total,
+        "band": updated["band"],
+        "breakdown": updated["breakdown"],
+        "hard_found": updated["hard_found"],
+        "hard_missing": updated["hard_missing"],
+        "writing_detail": writing["quality_detail"],
+    })
+
+
+@app.post("/results/<token>/reanalyze")
+def reanalyze_tailored(token):
+    """Apply selected edits, re-score the tailored resume, and open a comparison report."""
+    _verify_csrf()
+    d = _load(token)
+    job_text = d.get("job_text", "")
+    if not job_text:
+        flash("Original job description was not saved for this analysis.")
+        return redirect(url_for("results", token=token))
+
     ext = d["file_ext"]
     source_path = RESULT_DIR / f"{token}.source{ext}"
     if not source_path.exists():
         abort(404)
     source = source_path.read_bytes()
-    skipped_bullets = []
+    chosen, selected_rewrites, skill_mode, placements = _selected_options(d, request.form)
+
     try:
-        if ext == ".docx":
-            tailored = add_skills_to_docx(source, chosen, rewrites=selected_rewrites)
-        elif ext == ".pdf":
-            tailored, skipped_bullets = tailor_pdf(
-                source, chosen, rewrites=selected_rewrites, strict_bullets=False
-            )
-        else:
-            tailored = add_skills_to_text(source, chosen, rewrites=selected_rewrites)
+        tailored, skipped = _build_tailored_bytes(
+            d, source, chosen, selected_rewrites, skill_mode=skill_mode, placements=placements
+        )
     except ValueError as exc:
         flash(str(exc))
         return redirect(url_for("results", token=token))
+
+    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
+        tmp.write(tailored)
+        tmp_path = tmp.name
+    try:
+        new_text = extract_text(tmp_path, ext)
+        new_layout = inspect_layout(tmp_path, ext)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+    new_token, _ = _save_analysis(
+        source_bytes=tailored,
+        resume_text=new_text,
+        ext=ext,
+        job_text=job_text,
+        layout=new_layout,
+        skill_pack=d.get("skill_pack", "all"),
+        custom_skills_raw=",".join(d.get("custom_skills", [])),
+        filename=f"tailored_{d.get('filename', 'resume' + ext)}",
+        previous_score=d["result"]["total"],
+        previous_token=token,
+    )
+    if skipped:
+        flash(f"Note: {len(skipped)} PDF bullet rewrite(s) were skipped because they did not fit safely in place.")
+    return redirect(url_for("results", token=new_token))
+
+
+@app.route("/download/<token>/resume", methods=["GET", "POST"])
+def download_resume(token):
+    if request.method == "POST":
+        _verify_csrf()
+    d = _load(token)
+    is_fetch = request.headers.get("X-Requested-With") == "fetch"
+    chosen, selected_rewrites, skill_mode, placements = _selected_options(d, request.form)
+    ext = d["file_ext"]
+    source_path = RESULT_DIR / f"{token}.source{ext}"
+    if not source_path.exists():
+        abort(404)
+    source = source_path.read_bytes()
+    try:
+        tailored, skipped_bullets = _build_tailored_bytes(
+            d, source, chosen, selected_rewrites, skill_mode=skill_mode, placements=placements
+        )
+    except ValueError as exc:
+        if is_fetch:
+            return jsonify({"error": str(exc)}), 422
+        flash(str(exc))
+        return redirect(url_for("results", token=token))
+    except Exception:
+        app.logger.exception("tailored resume generation failed")
+        msg = "Could not edit this PDF in place safely. Try ATS-safe DOCX for a clean formatted copy."
+        if is_fetch:
+            return jsonify({"error": msg}), 500
+        flash(msg)
+        return redirect(url_for("results", token=token))
+
+    response = send_file(
+        io.BytesIO(tailored),
+        mimetype=mimetypes.guess_type(f"resume{ext}")[0] or "application/octet-stream",
+        as_attachment=True,
+        download_name=f"tailored_resume{ext}",
+    )
+    if skipped_bullets:
+        warning_msg = (
+            f"Downloaded {ext[1:].upper()}, but {len(skipped_bullets)} bullet rewrite(s) were skipped "
+            "because the PDF line or font could not be edited safely in place."
+        )
+        response.headers["X-ATS-Skipped-Bullets"] = str(len(skipped_bullets))
+        response.headers["X-ATS-Warning"] = warning_msg
+        if not is_fetch:
+            flash(warning_msg)
+    return response
+
+
+@app.post("/download/<token>/ats-docx")
+def download_ats_docx(token):
+    """Fallback clean single-column ATS-safe DOCX built from extracted resume text."""
+    _verify_csrf()
+    d = _load(token)
+    chosen, selected_rewrites, skill_mode, placements = _selected_options(d, request.form)
+    data = generate_ats_docx(
+        d["resume_text"],
+        d["contact"],
+        skills=chosen,
+        rewrites=selected_rewrites,
+        skill_mode=skill_mode,
+        placements=placements,
+        style_profile=d.get("style_profile"),
+    )
+    return send_file(
+        io.BytesIO(data),
+        mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        as_attachment=True,
+        download_name="ats_safe_resume.docx",
+    )
+
+
+@app.route("/download/<token>/report.json")
+def download_report(token):
+    d = _load(token)
+    return app.response_class(
+        json.dumps(d["result"], indent=2),
+        mimetype="application/json",
+        headers={"Content-Disposition": "attachment; filename=ats_report.json"},
+    )
+
+
+# --- JSON API (100% offline, stateless aside from 1-hour token cache) ---
+
+@app.get("/api/skills")
+def api_skills():
+    return jsonify({
+        "packs": [
+            {"key": key, "label": label, "count": len(PACKS[key]["skills"]) if key in PACKS else None}
+            for key, label in AVAILABLE_PACKS
+        ]
+    })
+
+
+@app.post("/api/analyze")
+def api_analyze():
+    f = request.files.get("resume_file")
+    job_text = (request.form.get("job_description") or "").strip()
+    skill_pack = _clean_pack(request.form.get("skill_pack"))
+    custom_skills_raw = request.form.get("custom_skills") or ""
+
+    if len(job_text.split()) < 20:
+        return jsonify({"error": "Job description must contain at least 20 words."}), 400
+    parsed, error = _parse_upload(f)
+    if error:
+        return jsonify({"error": error}), 400
+    source_bytes, resume_text, ext, layout, safe_name = parsed
+
+    token, payload = _save_analysis(
+        source_bytes=source_bytes,
+        resume_text=resume_text,
+        ext=ext,
+        job_text=job_text,
+        layout=layout,
+        skill_pack=skill_pack,
+        custom_skills_raw=custom_skills_raw,
+        filename=safe_name,
+    )
+    return jsonify({
+        "token": token,
+        "result": payload["result"],
+        "contact": payload["contact"],
+        "writing": payload["writing"],
+        "layout": payload["layout"],
+        "structure": payload["structure"],
+        "skill_placements": payload["skill_placements"],
+        "pdf_preflight": payload["pdf_preflight"],
+        "urls": {
+            "results": url_for("results", token=token),
+            "tailor": url_for("api_tailor", token=token),
+            "report": url_for("download_report", token=token),
+            "ats_docx": url_for("download_ats_docx", token=token),
+        },
+    })
+
+
+@app.post("/api/tailor/<token>")
+def api_tailor(token):
+    d = _load(token)
+    body = request.get_json(silent=True) if request.is_json else request.form
+    chosen, selected_rewrites, skill_mode, placements = _selected_options(d, body or {})
+    ext = d["file_ext"]
+    source_path = RESULT_DIR / f"{token}.source{ext}"
+    if not source_path.exists():
+        return jsonify({"error": "Source file not found or expired."}), 404
+    try:
+        tailored, skipped_bullets = _build_tailored_bytes(
+            d, source_path.read_bytes(), chosen, selected_rewrites, skill_mode=skill_mode, placements=placements
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 422
     response = send_file(
         io.BytesIO(tailored),
         mimetype=mimetypes.guess_type(f"resume{ext}")[0] or "application/octet-stream",
@@ -147,25 +624,36 @@ def download_resume(token):
     )
     if skipped_bullets:
         response.headers["X-ATS-Skipped-Bullets"] = str(len(skipped_bullets))
-        flash(
-            f"Downloaded {ext[1:].upper()}, but {len(skipped_bullets)} bullet rewrite(s) were skipped "
-            "because the PDF line or font could not be edited safely in place."
-        )
     return response
 
 
-@app.route("/download/<token>/report.json")
-def download_report(token):
-    d = _load(token)
-    return app.response_class(json.dumps(d["result"], indent=2), mimetype="application/json",
-                              headers={"Content-Disposition": "attachment; filename=ats_report.json"})
+@app.errorhandler(400)
+def bad_request(exc):
+    desc = getattr(exc, "description", "Session expired — please refresh the page and try again.")
+    if request.path.startswith("/api/") or request.headers.get("X-Requested-With") == "fetch":
+        return jsonify({"error": desc}), 400
+    flash(desc)
+    return render_template("index.html"), 400
+
+
+@app.errorhandler(404)
+def not_found(_):
+    if request.path.startswith("/api/") or request.headers.get("X-Requested-With") == "fetch":
+        return jsonify({"error": "Analysis not found or expired after 1 hour. Please upload your resume again."}), 404
+    return render_template("404.html"), 404
 
 
 @app.errorhandler(413)
 def too_large(_):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "That file is over the 5 MB limit."}), 413
     flash("That file is over the 5 MB limit.")
     return redirect(url_for("index"))
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=os.environ.get("FLASK_DEBUG") == "1")
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 5000)),
+        debug=os.environ.get("FLASK_DEBUG") == "1",
+    )

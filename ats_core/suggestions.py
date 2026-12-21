@@ -109,6 +109,9 @@ def build_tips(result: dict, contact: dict, writing: dict) -> list:
             tips.append((3, f"The job mentions a {edu['required']} degree; your resume shows {edu['found']}. Emphasize equivalent experience if you have it."))
         else:
             tips.append((3, f"The job mentions a {edu['required']} degree, and no matching degree was detected in your resume."))
+    if result.get("hard_skills_only"):
+        tips.append((3, "Listed in Skills only — consider demonstrating in Experience/Projects: "
+                        + ", ".join(result["hard_skills_only"][:8]) + "."))
     if result["soft_missing"]:
         tips.append((4, "The job also stresses: " + ", ".join(result["soft_missing"]) + ". Show these through examples, not adjectives."))
     return [t for _, t in sorted(tips, key=lambda x: x[0])]
