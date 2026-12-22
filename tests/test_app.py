@@ -1864,3 +1864,125 @@ def test_ai_gemini_recovers_from_server_disconnect(client, monkeypatch):
     assert resp.status_code == 200
     assert len(clients_created) == 2
     assert resp.get_json()["summary_note"] == "Recovered after reconnect."
+
+
+def test_ai_edits_all_apply_in_tailored_pdf_matching_style_and_no_json_report(client, monkeypatch):
+    import json
+    import sys
+    import types
+    import pdfplumber
+
+    monkeypatch.setenv("ATS_AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "e2e-pdf-test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+    navy = (0x1F / 255, 0x4E / 255, 0x79 / 255)   # #1F4E79 headings
+    slate = (0x2B / 255, 0x3A / 255, 0x4A / 255)  # #2B3A4A body
+
+    pdf = pymupdf.open()
+    pg = pdf.new_page(width=595, height=842)
+    pg.insert_text((40, 56), "Alex Rivera", fontsize=14, fontname="tibo", color=navy)
+    pg.insert_text((40, 74), "alex@example.com | +1 415-555-0199", fontsize=10, fontname="tiro", color=slate)
+    pg.insert_text((40, 98), "Summary", fontsize=11, fontname="tibo", color=navy)
+    pg.insert_text((40, 114), "Backend engineer who ships reliable services.", fontsize=10, fontname="tiro", color=slate)
+    pg.insert_text((40, 140), "Experience", fontsize=11, fontname="tibo", color=navy)
+    # Bullet with bold lead-in on line 1 to verify design analyzer preserves regular body font/color!
+    pg.insert_text((40, 158), "- Responsible for developing ", fontsize=10, fontname="tibo", color=navy)
+    pg.insert_text((170, 158), "Flask REST APIs serving 2M requests per day", fontsize=10, fontname="tiro", color=slate)
+    pg.insert_text((40, 176), "- Worked on Docker deployments to AWS cloud infrastructure", fontsize=10, fontname="tiro", color=slate)
+    pg.insert_text((40, 200), "Education", fontsize=11, fontname="tibo", color=navy)
+    pg.insert_text((40, 216), "B.Sc. Computer Science, State University", fontsize=10, fontname="tiro", color=slate)
+    pg.insert_text((40, 240), "Skills", fontsize=11, fontname="tibo", color=navy)
+    pg.insert_text((40, 258), "Programming & Cloud: Python, Flask, SQL, Docker, AWS, Git.", fontsize=10, fontname="tiro", color=slate)
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    class FakeInteractions:
+        def create(self, **kwargs):
+            txt = kwargs["input"].lower()
+            if "professional summary" in txt:
+                payload = {
+                    "suggested_summary": "Backend engineer specializing in Python, Flask REST APIs, AWS, and Docker deployments.",
+                    "reason": "Matched backend JD.",
+                    "keywords_woven": ["Python", "Flask", "AWS"],
+                }
+            else:
+                payload = {
+                    "skill_placements": [
+                        {"skill": "Kubernetes", "target_key": "group:0", "reason": "Fits cloud stack"}
+                    ],
+                    "bullet_rewrites": [
+                        {
+                            "original": "Responsible for developing Flask REST APIs serving 2M requests per day",
+                            "replacement": "Engineered scalable Flask REST APIs serving 2M daily requests with strong uptime",
+                            "reason": "Stronger action verb",
+                        }
+                    ],
+                    "summary_note": "Placed Kubernetes and rewrote 1 bullet.",
+                }
+            return types.SimpleNamespace(output_text=json.dumps(payload))
+
+    class FakeClient:
+        def __init__(self, api_key=None):
+            self.interactions = FakeInteractions()
+
+    fake_google = types.ModuleType("google")
+    fake_genai = types.ModuleType("google.genai")
+    fake_genai.Client = FakeClient
+    fake_google.genai = fake_genai
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (io.BytesIO(pdf_bytes), "styled_ai.pdf"), "job_description": JD},
+        content_type="multipart/form-data",
+    )
+    token = r.headers["Location"].rsplit("/", 1)[1]
+
+    # Confirm Report (.json) download format is completely removed.
+    html = client.get(r.headers["Location"]).get_data(as_text=True)
+    assert "Report (.json)" not in html
+    assert client.get(f"/download/{token}/report.json").status_code == 404
+
+    assert client.post(f"/results/{token}/auto-edit", data={"add": ["Kubernetes"]}).status_code == 200
+    assert client.post(f"/results/{token}/ai-summary").status_code == 200
+
+    dl = client.post(
+        f"/download/{token}/resume",
+        data={
+            "add": ["Kubernetes"],
+            "skill_mode": "append",
+            "placement_Kubernetes": "group:0",
+            "has_rewrite_controls": "1",
+            "ai_rewrite": ["0"],
+            "apply_ai_summary": "1",
+        },
+    )
+    assert dl.status_code == 200
+    assert "X-ATS-Skipped-Bullets" not in dl.headers
+
+    with pdfplumber.open(io.BytesIO(dl.data)) as check_pdf:
+        text = check_pdf.pages[0].extract_text()
+    assert "Backend engineer specializing in Python" in text
+    assert "Engineered scalable Flask REST APIs" in text
+    assert "Kubernetes" in text
+    assert "Backend engineer who ships reliable services." not in text
+
+    # Every inserted AI span must match the original resume's regular Times font & slate color (#2B3A4A).
+    out_doc = pymupdf.open(stream=dl.data, filetype="pdf")
+    for needle in ("specializing", "Engineered", "Kubernetes"):
+        spans = [
+            sp
+            for b in out_doc[0].get_text("dict")["blocks"]
+            for l in b.get("lines", [])
+            for sp in l.get("spans", [])
+            if needle in sp["text"]
+        ]
+        assert spans, f"Missing span for {needle}"
+        sp = spans[0]
+        assert "times" in sp["font"].lower()
+        assert not (int(sp["flags"]) & 16), f"{needle} should not be bold"
+        rgb = (sp["color"] >> 16 & 255, sp["color"] >> 8 & 255, sp["color"] & 255)
+        assert rgb == (0x2B, 0x3A, 0x4A), f"{needle} color mismatch: {rgb}"
+    out_doc.close()

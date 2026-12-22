@@ -749,16 +749,6 @@ def download_ats_docx(token):
     )
 
 
-@app.route("/download/<token>/report.json")
-def download_report(token):
-    d = _load(token)
-    return app.response_class(
-        json.dumps(d["result"], indent=2),
-        mimetype="application/json",
-        headers={"Content-Disposition": "attachment; filename=ats_report.json"},
-    )
-
-
 # --- JSON API (100% offline, stateless aside from 1-hour token cache) ---
 
 @app.get("/api/ai/status")
@@ -842,7 +832,6 @@ def api_analyze():
         "urls": {
             "results": url_for("results", token=token),
             "tailor": url_for("api_tailor", token=token),
-            "report": url_for("download_report", token=token),
             "ats_docx": url_for("download_ats_docx", token=token),
         },
     })

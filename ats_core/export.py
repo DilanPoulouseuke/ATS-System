@@ -539,6 +539,50 @@ def extract_style_profile(source: bytes, ext: str) -> dict:
     return profile
 
 
+def _analyze_pdf_design(document) -> dict:
+    """Analyze the entire PDF BEFORE editing: dominant body/heading font, size, color, and column layout."""
+    body_buckets: dict[tuple, list] = {}
+    heading_buckets: dict[tuple, list] = {}
+    first_divider = None
+    for pno, page in enumerate(document):
+        if pno == 0:
+            first_divider = _detect_column_divider_x(page)
+        for block in page.get_text("dict")["blocks"]:
+            if block.get("type") != 0:
+                continue
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    txt = (span.get("text") or "").strip()
+                    if not txt or not _span_has_text(span):
+                        continue
+                    key = (
+                        (span.get("font") or "").split("+")[-1],
+                        round(float(span.get("size", 10.0)) * 2) / 2,
+                        int(span.get("color", 0)),
+                        int(span.get("flags", 0)) & 28,  # preserve serif/mono/bold bits
+                    )
+                    bucket = heading_buckets if _span_is_bold(span) else body_buckets
+                    entry = bucket.get(key)
+                    if entry is None:
+                        bucket[key] = [len(txt), span]
+                    else:
+                        entry[0] += len(txt)
+
+    best_body_span = max(body_buckets.values(), key=lambda v: v[0])[1] if body_buckets else None
+    best_heading_span = max(heading_buckets.values(), key=lambda v: v[0])[1] if heading_buckets else best_body_span
+    return {
+        "body_span": best_body_span,
+        "heading_span": best_heading_span,
+        "body_size": float(best_body_span.get("size", 10.0)) if best_body_span else 10.0,
+        "body_color": _pdf_color(best_body_span) if best_body_span else (0.11, 0.13, 0.19),
+        "body_color_hex": _color_to_hex(_pdf_color(best_body_span)) if best_body_span else "#1C2230",
+        "heading_color": _pdf_color(best_heading_span) if best_heading_span else (0.11, 0.13, 0.19),
+        "heading_color_hex": _color_to_hex(_pdf_color(best_heading_span)) if best_heading_span else "#1C2230",
+        "divider_x": first_divider,
+        "is_two_col": first_divider is not None,
+    }
+
+
 def _sample_background_color(page, rect):
     """Find the fill color behind rect from vector drawings, defaulting to white."""
     center = pymupdf.Point((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2)
@@ -1043,7 +1087,7 @@ def _wrap_words_to_lines(
     return lines
 
 
-def _locate_pdf_bullet_block(document, page, original: str, improved: str):
+def _locate_pdf_bullet_block(document, page, original: str, improved: str, design: dict | None = None):
     """Locate a single-line OR wrapped multi-line/multi-span PDF bullet block for reflow replacement."""
     page_lines = [
         (page.number, line, line.get("spans", []))
@@ -1061,58 +1105,69 @@ def _locate_pdf_bullet_block(document, page, original: str, improved: str):
         return None
     anchor_3 = " ".join(orig_words[:min(3, len(orig_words))])
     anchor_2 = " ".join(orig_words[:2])
+    orig_word_set = {w.strip(".,;:") for w in orig_words if len(w) > 2}
 
-    start_idx = None
+    # Score ALL candidate starting lines so bullets sharing the same first 2 words never collide.
+    best_candidate = None
+    best_overlap = 0.0
     for idx, (_, line, spans) in enumerate(page_lines):
         raw_line = _normalize_pdf_text("".join(s.get("text", "") for s in spans)).strip()
         low_line = re.sub(r"\s+", " ", raw_line).lower()
         stripped_low = re.sub(r"^[•*▪●◦‣▸►–\-]\s*", "", low_line)
-        if norm_orig in stripped_low or stripped_low.startswith(anchor_3) or (len(anchor_2) >= 10 and stripped_low.startswith(anchor_2)):
-            # Verify enough words overlap so we don't match an unrelated bullet.
-            start_idx = idx
-            break
-    if start_idx is None:
+        if not (norm_orig in stripped_low or stripped_low.startswith(anchor_3) or (len(anchor_2) >= 10 and stripped_low.startswith(anchor_2))):
+            continue
+        fbox = pymupdf.Rect(line["bbox"])
+        reg_cand = _pick_regular_span(spans)
+        fs_cand = float(reg_cand.get("size", 9.5))
+        lh_cand = max(fs_cand * 1.22, fbox.height)
+        blines = [(line, spans)]
+        cbox = pymupdf.Rect(fbox)
+        cnorm = stripped_low
+        for _, nline, nspans in page_lines[idx + 1:]:
+            if len(cnorm) >= len(norm_orig) + 4 and norm_orig in cnorm:
+                break
+            nbox = pymupdf.Rect(nline["bbox"])
+            nraw = _normalize_pdf_text("".join(s.get("text", "") for s in nspans)).strip()
+            if not nraw or (nbox.y0 - cbox.y1 > max(lh_cand * 0.65, 6.0)):
+                break
+            if re.match(r"^[•*▪●◦‣▸►–\-]\s+", nraw) or match_top_level_section(nraw) or _is_section_boundary(nraw):
+                break
+            if nbox.x0 > fbox.x0 + 48 or nbox.x0 < fbox.x0 - 20:
+                break
+            blines.append((nline, nspans))
+            cnorm = (cnorm + " " + re.sub(r"\s+", " ", nraw).lower()).strip()
+            cbox = nbox
+        found_set = {w.strip(".,;:") for w in cnorm.split() if len(w) > 2}
+        overlap = (len(orig_word_set & found_set) / len(orig_word_set)) if orig_word_set else 1.0
+        if overlap >= 0.6 and overlap > best_overlap:
+            best_overlap = overlap
+            best_candidate = (idx, blines)
+
+    if best_candidate is None:
         return None
 
-    _, first_line, first_spans = page_lines[start_idx]
+    _, block_lines = best_candidate
+    first_line, first_spans = block_lines[0]
     first_box = pymupdf.Rect(first_line["bbox"])
     first_raw = _normalize_pdf_text("".join(s.get("text", "") for s in first_spans)).strip()
     bm = re.match(r"^([•*▪●◦‣▸►–\-]\s*)", first_raw)
     bullet_prefix = bm.group(1) if bm else ""
-    reg_span = _pick_regular_span(first_spans)
+
+    # Pick a regular (non-bold) content span across ALL lines of the bullet block,
+    # falling back to the resume-wide dominant body span from _analyze_pdf_design().
+    all_block_spans = [sp for _, sps in block_lines for sp in sps]
+    non_bold_block = [sp for sp in all_block_spans if _span_has_text(sp) and not _span_is_bold(sp)]
+    if non_bold_block:
+        reg_span = non_bold_block[-1]
+    elif design and design.get("body_span"):
+        reg_span = dict(design["body_span"])
+        if first_spans:
+            reg_span["origin"] = first_spans[0].get("origin", (first_box.x0, first_box.y1 - 2))
+    else:
+        reg_span = _pick_regular_span(all_block_spans)
+
     fontsize = float(reg_span.get("size", 9.5))
     line_height = max(fontsize * 1.22, first_box.height)
-
-    # Gather continuation lines belonging to this same wrapped bullet.
-    block_lines = [(first_line, first_spans)]
-    cur_box = pymupdf.Rect(first_box)
-    combined_norm = re.sub(r"^[•*▪●◦‣▸►–\-]\s*", "", re.sub(r"\s+", " ", first_raw).lower())
-    for _, nxt_line, nxt_spans in page_lines[start_idx + 1:]:
-        if len(combined_norm) >= len(norm_orig) + 4 and norm_orig in combined_norm:
-            break
-        nxt_box = pymupdf.Rect(nxt_line["bbox"])
-        nxt_raw = _normalize_pdf_text("".join(s.get("text", "") for s in nxt_spans)).strip()
-        if not nxt_raw:
-            break
-        # Stop at blank vertical gap, new bullet, or new section heading.
-        if nxt_box.y0 - cur_box.y1 > max(line_height * 0.65, 6.0):
-            break
-        if re.match(r"^[•*▪●◦‣▸►–\-]\s+", nxt_raw):
-            break
-        if match_top_level_section(nxt_raw) or _is_section_boundary(nxt_raw):
-            break
-        # Continuation must sit close to the bullet's left edge.
-        if nxt_box.x0 > first_box.x0 + 48 or nxt_box.x0 < first_box.x0 - 20:
-            break
-        block_lines.append((nxt_line, nxt_spans))
-        combined_norm = (combined_norm + " " + re.sub(r"\s+", " ", nxt_raw).lower()).strip()
-        cur_box = nxt_box
-
-    # Require reasonable overlap with original bullet text to prevent wrong-line edits.
-    orig_word_set = {w.strip(".,;:") for w in orig_words if len(w) > 2}
-    found_word_set = {w.strip(".,;:") for w in combined_norm.split() if len(w) > 2}
-    if orig_word_set and (len(orig_word_set & found_word_set) / len(orig_word_set)) < 0.6:
-        return None
 
     union_rect = pymupdf.Rect(first_box)
     for bline, _ in block_lines[1:]:
@@ -1312,7 +1367,7 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
         y += chosen_lh
 
 
-def _apply_pdf_summary_override(document, summary_override: str) -> None:
+def _apply_pdf_summary_override(document, summary_override: str, design: dict | None = None) -> None:
     """Replace an existing PDF Summary/Objective section (or insert above first section)."""
     text = (summary_override or "").strip()
     if not text:
@@ -1357,7 +1412,15 @@ def _apply_pdf_summary_override(document, summary_override: str) -> None:
                 break
             union |= pymupdf.Rect(bline["bbox"])
         page = document[pno]
-        reg_span = _pick_regular_span(body_lines[0][2])
+        all_sum_spans = [sp for _, _, sps in body_lines for sp in sps]
+        non_bold_sum = [sp for sp in all_sum_spans if _span_has_text(sp) and not _span_is_bold(sp)]
+        if non_bold_sum:
+            reg_span = non_bold_sum[0]
+        elif design and design.get("body_span"):
+            reg_span = dict(design["body_span"])
+            reg_span["origin"] = body_lines[0][2][0].get("origin", (first_box.x0, first_box.y1 - 2))
+        else:
+            reg_span = _pick_regular_span(body_lines[0][2])
         fontsize = float(reg_span.get("size", 9.5))
         lh = max(fontsize * 1.24, first_box.height)
         fontname, used_fb, fobj, fsrc = _pdf_font_info(document, page, reg_span, sample_text=text)
@@ -1392,8 +1455,8 @@ def _apply_pdf_summary_override(document, summary_override: str) -> None:
         page = document[pno]
         w, h = page.rect.width, page.rect.height
         fbox = pymupdf.Rect(fline["bbox"])
-        bold_span = _pick_bold_span(fspans)
-        reg_span = _pick_regular_span(fspans)
+        bold_span = (design.get("heading_span") if design else None) or _pick_bold_span(fspans)
+        reg_span = (design.get("body_span") if design else None) or _pick_regular_span(fspans)
         h_size = float(bold_span.get("size", 10.5))
         b_size = min(float(reg_span.get("size", 9.5)), h_size - 0.5) if h_size > 9 else 9.0
         b_size = max(b_size, 8.5)
@@ -1460,7 +1523,7 @@ def _apply_pdf_summary_override(document, summary_override: str) -> None:
         document.delete_page(pno + 1)
 
 
-def _replace_pdf_bullets(document, rewrites, strict: bool = False) -> list[str]:
+def _replace_pdf_bullets(document, rewrites, strict: bool = False, design: dict | None = None) -> list[str]:
     skipped = []
     for original, improved in rewrites:
         found = False
@@ -1489,7 +1552,7 @@ def _replace_pdf_bullets(document, rewrites, strict: bool = False) -> list[str]:
                 break
 
             # 2. Fallback: wrapped/longer/multi-span bullet block replacement with vector reflow.
-            block_plan = _locate_pdf_bullet_block(document, page, original, improved)
+            block_plan = _locate_pdf_bullet_block(document, page, original, improved, design=design)
             if block_plan is not None:
                 _apply_pdf_block_reflow(document, page_index, block_plan)
                 found = True
@@ -2215,6 +2278,7 @@ def preflight_pdf(source: bytes, rewrites=(), sample_skills=(), skill_mode: str 
         return result
 
     try:
+        design = _analyze_pdf_design(document)
         probe_skills = _selected_skills(sample_skills) or ["Docker"]
         try:
             plan = _locate_pdf_skills_insertion(document, probe_skills, skill_mode=skill_mode)
@@ -2242,7 +2306,7 @@ def preflight_pdf(source: bytes, rewrites=(), sample_skills=(), skill_mode: str 
                     if plan.get("tinted"):
                         result["has_tinted_bg"] = True
                     break
-                block_plan = _locate_pdf_bullet_block(document, page, original, improved)
+                block_plan = _locate_pdf_bullet_block(document, page, original, improved, design=design)
                 if block_plan is not None:
                     editable = True
                     reason = None
@@ -2281,9 +2345,11 @@ def tailor_pdf(
 
     document = pymupdf.open(stream=source, filetype="pdf")
     try:
+        # 1. Analyze the resume's format, font, size, color, and column layout FIRST.
+        design = _analyze_pdf_design(document)
         if summary_override and summary_override.strip():
-            _apply_pdf_summary_override(document, summary_override)
-        skipped = _replace_pdf_bullets(document, rewrites, strict=strict_bullets)
+            _apply_pdf_summary_override(document, summary_override, design=design)
+        skipped = _replace_pdf_bullets(document, rewrites, strict=strict_bullets, design=design)
         if not skills:
             return document.tobytes(), skipped
 
