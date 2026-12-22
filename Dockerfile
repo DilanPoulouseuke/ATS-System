@@ -6,6 +6,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Install metric-compatible fonts (Latin Modern for LaTeX resumes, Liberation, Carlito/Caladea for Calibri/Cambria)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    fonts-lmodern fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 

@@ -359,15 +359,38 @@ def _find_system_font(source_name: str, is_bold: bool, is_italic: bool, sample_t
 def _font_supports_text(font_data: bytes, sample_text: str) -> bool:
     if not sample_text:
         return True
-    # Subsetted LaTeX Type1 fonts often omit /space (code 32), causing spaces to render as (cid:0).
-    if " " in sample_text and font_data[:20].startswith(b"%!PS-AdobeFont"):
-        if b"/space put" not in font_data:
-            return False
     try:
         font = pymupdf.Font(fontbuffer=font_data)
     except Exception:
         return False
-    return all(font.has_glyph(ord(ch)) > 0 for ch in sample_text)
+    # Check every non-space glyph; spaces on subsetted Type1 fonts lacking /space
+    # are rendered cleanly via exact cursor advances in _draw_text_safe().
+    return all(ch.isspace() or font.has_glyph(ord(ch)) > 0 for ch in sample_text)
+
+
+def _draw_text_safe(page, pos, text: str, fontname: str, fontsize: float, color, font_source: dict | None = None) -> None:
+    """Draw text preserving embedded fonts even when a subsetted Type1 font omits /space."""
+    if not text:
+        return
+    if not (font_source and font_source.get("no_space_glyph")):
+        page.insert_text(pos, text, fontname=fontname, fontsize=fontsize, color=color)
+        return
+    x, y = float(pos[0]), float(pos[1])
+    fobj = font_source.get("font_obj")
+    space_ratio = float(font_source.get("space_ratio") or 0.34)
+    space_w = space_ratio * fontsize
+    for chunk in re.findall(r"\S+|\s+", text):
+        if chunk.isspace():
+            x += space_w * len(chunk)
+        else:
+            page.insert_text((x, y), chunk, fontname=fontname, fontsize=fontsize, color=color)
+            if fobj is not None:
+                try:
+                    x += float(fobj.text_length(chunk, fontsize=fontsize))
+                except Exception:
+                    x += float(pymupdf.get_text_length(chunk, fontname="tiro", fontsize=fontsize))
+            else:
+                x += float(pymupdf.get_text_length(chunk, fontname="tiro", fontsize=fontsize))
 
 
 def _pdf_font_info(document, page, span, sample_text: str = "") -> tuple[str, bool, object, dict | None]:
@@ -409,7 +432,22 @@ def _pdf_font_info(document, page, span, sample_text: str = "") -> tuple[str, bo
                 fobj = pymupdf.Font(fontbuffer=font_data)
             except Exception:
                 fobj = None
-            return fontname, False, fobj, {"fontbuffer": font_data}
+            is_type1 = font_data[:20].startswith(b"%!PS-AdobeFont")
+            no_space_glyph = bool(is_type1 and b"/space put" not in font_data)
+            space_ratio = 0.34
+            if fobj is not None:
+                try:
+                    adv = float(fobj.glyph_advance(32))
+                    if 0.33 <= adv <= 0.65:
+                        space_ratio = adv
+                except Exception:
+                    pass
+            return fontname, False, fobj, {
+                "fontbuffer": font_data,
+                "no_space_glyph": no_space_glyph,
+                "space_ratio": space_ratio,
+                "font_obj": fobj,
+            }
         if not font_data:
             b14_m = _exact_base14_name(basefont, span)
             if b14_m:
@@ -1273,7 +1311,7 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
         y = first_baseline
         for idx, tline in enumerate(lines):
             lx = first_x0 if idx == 0 else cont_x0
-            page.insert_text((lx, y), tline, fontname=fontname, fontsize=fontsize, color=color)
+            _draw_text_safe(page, (lx, y), tline, fontname=fontname, fontsize=fontsize, color=color, font_source=font_source)
             y += line_height
         return
 
@@ -1329,7 +1367,7 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
         y = first_baseline
         for idx, tline in enumerate(lines):
             lx = first_x0 if idx == 0 else cont_x0
-            new_page.insert_text((lx, y), tline, fontname=fontname, fontsize=fontsize, color=color)
+            _draw_text_safe(new_page, (lx, y), tline, fontname=fontname, fontsize=fontsize, color=color, font_source=font_source)
             y += line_height
 
         # Shift ONLY this column's lower slice downward.
@@ -1375,7 +1413,7 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
     y = first_baseline
     for idx, tline in enumerate(chosen_lines):
         lx = first_x0 if idx == 0 else cont_x0
-        page.insert_text((lx, y), tline, fontname=fontname, fontsize=chosen_size, color=color)
+        _draw_text_safe(page, (lx, y), tline, fontname=fontname, fontsize=chosen_size, color=color, font_source=font_source)
         y += chosen_lh
 
 
@@ -1510,10 +1548,10 @@ def _apply_pdf_summary_override(document, summary_override: str, design: dict | 
         _ensure_page_font(new_page, h_font, h_src)
         _ensure_page_font(new_page, b_font, b_src)
         hy = split_y + h_size + 1.0
-        new_page.insert_text((x0, hy), "SUMMARY", fontname=h_font, fontsize=h_size, color=_pdf_color(bold_span))
+        _draw_text_safe(new_page, (x0, hy), "SUMMARY", fontname=h_font, fontsize=h_size, color=_pdf_color(bold_span), font_source=h_src)
         by = hy + b_lh + 2.0
         for tline in lines:
-            new_page.insert_text((x0, by), tline, fontname=b_font, fontsize=b_size, color=_pdf_color(reg_span))
+            _draw_text_safe(new_page, (x0, by), tline, fontname=b_font, fontsize=b_size, color=_pdf_color(reg_span), font_source=b_src)
             by += b_lh
 
         tail_end = max(split_y, h - insert_height)
@@ -1555,12 +1593,14 @@ def _replace_pdf_bullets(document, rewrites, strict: bool = False, design: dict 
                 page.add_redact_annot(bounds, fill=plan["bg_color"], cross_out=False)
                 page.apply_redactions(images=0, graphics=0)
                 _ensure_page_font(page, plan["fontname"], plan.get("font_source"))
-                page.insert_text(
+                _draw_text_safe(
+                    page,
                     (bounds.x0 + 0.5, plan["baseline"]),
                     plan["text"],
                     fontname=plan["fontname"],
                     fontsize=plan["fontsize"],
                     color=plan["color"],
+                    font_source=plan.get("font_source"),
                 )
                 found = True
                 break
@@ -2140,26 +2180,29 @@ def _apply_pdf_plan(plan: dict) -> None:
         page.apply_redactions(images=0, graphics=0)
     if plan["mode"] == "inline":
         _ensure_page_font(page, plan["fontname"], plan.get("font_source"))
-        page.insert_text(
-            plan["pos"], plan["text"],
+        _draw_text_safe(
+            page, plan["pos"], plan["text"],
             fontname=plan["fontname"], fontsize=plan["fontsize"], color=plan["color"],
+            font_source=plan.get("font_source"),
         )
     elif plan["mode"] == "multi":
         sources = plan.get("font_sources") or {}
         for fname, fsrc in sources.items():
             _ensure_page_font(page, fname, fsrc)
         for pos, text_line, fname, fsize, fcolor in plan["ops"]:
-            page.insert_text(pos, text_line, fontname=fname, fontsize=fsize, color=fcolor)
+            _draw_text_safe(page, pos, text_line, fontname=fname, fontsize=fsize, color=fcolor, font_source=sources.get(fname))
     else:
         _ensure_page_font(page, plan["bold_font"], plan.get("bold_source"))
         _ensure_page_font(page, plan["regular_font"], plan.get("regular_source"))
-        page.insert_text(
-            plan["label_pos"], plan["label"],
+        _draw_text_safe(
+            page, plan["label_pos"], plan["label"],
             fontname=plan["bold_font"], fontsize=plan["label_size"], color=plan["bold_color"],
+            font_source=plan.get("bold_source"),
         )
-        page.insert_text(
-            plan["value_pos"], plan["values"],
+        _draw_text_safe(
+            page, plan["value_pos"], plan["values"],
             fontname=plan["regular_font"], fontsize=plan["fontsize"], color=plan["regular_color"],
+            font_source=plan.get("regular_source"),
         )
 
 
@@ -2439,12 +2482,13 @@ def tailor_pdf(
                         _paste_clean_slice(new_page, pno, src_rect, dst_rect, w, h)
 
                     # Draw any inline portion on the original baseline + extra wrapped lines in the opened gap.
-                    for fname, fsrc in (sp.get("font_sources") or {}).items():
+                    sp_sources = sp.get("font_sources") or {}
+                    for fname, fsrc in sp_sources.items():
                         _ensure_page_font(new_page, fname, fsrc)
                     for pos, text_line, fname, fsize, fcolor in sp.get("inline_ops", []):
-                        new_page.insert_text((pos[0], pos[1] + cumulative), text_line, fontname=fname, fontsize=fsize, color=fcolor)
+                        _draw_text_safe(new_page, (pos[0], pos[1] + cumulative), text_line, fontname=fname, fontsize=fsize, color=fcolor, font_source=sp_sources.get(fname))
                     for pos, text_line, fname, fsize, fcolor in sp.get("extra_ops", []):
-                        new_page.insert_text((pos[0], pos[1] + cumulative), text_line, fontname=fname, fontsize=fsize, color=fcolor)
+                        _draw_text_safe(new_page, (pos[0], pos[1] + cumulative), text_line, fontname=fname, fontsize=fsize, color=fcolor, font_source=sp_sources.get(fname))
 
                     cumulative += sh
                     src_cursor = sy
