@@ -620,9 +620,92 @@ def _wrap_tokens_to_lines(tokens: list[str], first_max_width: float, cont_max_wi
     return lines
 
 
+def _detect_column_divider_x(page) -> float | None:
+    """Detect the x-coordinate dividing a two-column PDF page (vector line or text gutter)."""
+    w, h = page.rect.width, page.rect.height
+    # 1. Prefer an explicit tall thin vertical divider line/rect between columns.
+    best_line = None
+    best_height = 0.0
+    try:
+        for dr in page.get_drawings():
+            r = dr.get("rect")
+            if r is None:
+                continue
+            rx0, ry0, rx1, ry1 = float(r.x0), float(r.y0), float(r.x1), float(r.y1)
+            rw, rh = rx1 - rx0, ry1 - ry0
+            cx = (rx0 + rx1) / 2.0
+            if rw <= 4.0 and rh >= h * 0.22 and (w * 0.22 <= cx <= w * 0.62):
+                if rh > best_height:
+                    best_height = rh
+                    best_line = cx
+    except Exception:
+        pass
+    if best_line is not None:
+        return best_line
+
+    # 2. Fall back to text-block gutter geometry (handles borderless 2-column resumes).
+    left_blocks, right_blocks = [], []
+    for block in page.get_text("blocks"):
+        if len(block) < 5:
+            continue
+        x0, y0, x1, y1, text = float(block[0]), float(block[1]), float(block[2]), float(block[3]), str(block[4])
+        if not text.strip() or len(text.split()) < 2:
+            continue
+        if x1 < w * 0.56 and x0 < w * 0.25:
+            left_blocks.append((x0, y0, x1, y1))
+        elif x0 > w * 0.30:
+            right_blocks.append((x0, y0, x1, y1))
+    overlaps = 0
+    best_left_max = 0.0
+    best_right_min = w
+    for lx0, ly0, lx1, ly1 in left_blocks:
+        for rx0, ry0, rx1, ry1 in right_blocks:
+            if min(ly1, ry1) - max(ly0, ry0) > 10 and rx0 - lx1 >= 6.0:
+                overlaps += 1
+                best_left_max = max(best_left_max, lx1)
+                best_right_min = min(best_right_min, rx0)
+    if overlaps >= 2 and best_right_min - best_left_max >= 6.0:
+        return (best_left_max + best_right_min) / 2.0
+    return None
+
+
+def _column_band_for_rect(page, rect: pymupdf.Rect) -> tuple[float, float, bool]:
+    """Return (col_x0, col_x1, is_two_col) clamping edits safely away from any vertical divider."""
+    w = page.rect.width
+    divider_x = _detect_column_divider_x(page)
+    if divider_x is None:
+        return 0.0, w, False
+    # If the rect clearly starts in the right column:
+    if rect.x0 >= divider_x - 4.0:
+        return divider_x + 1.5, w, True
+    # If the rect starts in the left column and doesn't span far across the page (not a full-width header):
+    if rect.x0 < divider_x and (rect.x1 <= divider_x + 28.0 or rect.width < w * 0.58):
+        return 0.0, divider_x - 1.5, True
+    return 0.0, w, False
+
+
+def _column_content_bottom(page, col_x0: float, col_x1: float) -> float:
+    """Lowest y coordinate occupied by visible text inside [col_x0, col_x1]."""
+    bottom = 0.0
+    for block in page.get_text("dict")["blocks"]:
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            spans = line.get("spans", [])
+            if not any((s.get("text") or "").strip() for s in spans):
+                continue
+            bx0, _, bx1, by1 = line["bbox"]
+            if bx1 > col_x0 + 2.0 and bx0 < col_x1 - 2.0:
+                bottom = max(bottom, float(by1))
+    return bottom
+
+
 def _column_right_limit(page, line_box, baseline: float) -> float:
-    """Detect the right edge of the current column (handles 2-column layouts)."""
+    """Detect the right edge of the current column (respects vertical divider lines & 2-col gutters)."""
     max_x = page.rect.width - 30
+    _, col_x1, is_two_col = _column_band_for_rect(page, line_box)
+    if is_two_col and col_x1 < page.rect.width - 10:
+        max_x = min(max_x, col_x1 - 7.0)
     for block in page.get_text("dict")["blocks"]:
         for line in block.get("lines", []):
             for other in line.get("spans", []):
@@ -1038,9 +1121,16 @@ def _locate_pdf_bullet_block(document, page, original: str, improved: str):
     if bullet_prefix and len(block_lines) == 1:
         cont_x0 = first_box.x0
 
+    col_x0, col_x1, is_two_col = _column_band_for_rect(page, union_rect)
+    # Clamp union_rect strictly inside its column so redaction never erases the divider or neighbor column.
+    if is_two_col:
+        union_rect.x0 = max(union_rect.x0, col_x0 + 0.5)
+        union_rect.x1 = min(union_rect.x1, col_x1 - 0.5)
+
     right_limit = _column_right_limit(page, union_rect, reg_span.get("origin", (0, first_box.y1 - 2))[1])
-    # Give single-column lines the natural page margin if the original text stopped short.
-    if right_limit < first_box.x0 + 180 and _page_is_single_column_below(page, union_rect.y1):
+    if is_two_col:
+        right_limit = min(right_limit, col_x1 - 7.0)
+    elif right_limit < first_box.x0 + 180 and _page_is_single_column_below(page, union_rect.y1):
         right_limit = page.rect.width - 36
 
     new_text = (bullet_prefix + improved.strip()) if bullet_prefix else improved.strip()
@@ -1050,8 +1140,11 @@ def _locate_pdf_bullet_block(document, page, original: str, improved: str):
     return {
         "mode": "block_reflow",
         "block_rect": union_rect,
-        "first_x0": first_box.x0,
-        "cont_x0": cont_x0,
+        "col_x0": col_x0,
+        "col_x1": col_x1,
+        "is_two_col": is_two_col,
+        "first_x0": max(first_box.x0, col_x0 + 1.0) if is_two_col else first_box.x0,
+        "cont_x0": max(cont_x0, col_x0 + 1.0) if is_two_col else cont_x0,
         "right_limit": right_limit,
         "first_baseline": first_baseline,
         "new_text": new_text,
@@ -1068,13 +1161,17 @@ def _locate_pdf_bullet_block(document, page, original: str, improved: str):
 
 
 def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
-    """Replace a PDF text block (bullet or summary), shifting lower content down cleanly when taller."""
+    """Replace a PDF text block (bullet or summary), shifting ONLY that column downward when taller."""
     page = document[page_number]
     w, h = page.rect.width, page.rect.height
     rect = pymupdf.Rect(plan["block_rect"])
+    if "col_x0" in plan and "col_x1" in plan:
+        col_x0, col_x1, is_two_col = float(plan["col_x0"]), float(plan["col_x1"]), bool(plan.get("is_two_col"))
+    else:
+        col_x0, col_x1, is_two_col = _column_band_for_rect(page, rect)
     first_x0 = float(plan["first_x0"])
     cont_x0 = float(plan["cont_x0"])
-    right_limit = float(plan["right_limit"])
+    right_limit = min(float(plan["right_limit"]), col_x1 - 7.0) if is_two_col else float(plan["right_limit"])
     first_baseline = float(plan["first_baseline"])
     fontname = plan["fontname"]
     font_obj = plan.get("font_obj")
@@ -1085,18 +1182,23 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
     bg_color = plan.get("bg_color", (1, 1, 1))
     new_text = plan["new_text"]
 
-    first_max = max(right_limit - first_x0, 60.0)
-    cont_max = max(right_limit - cont_x0, 60.0)
+    first_max = max(right_limit - first_x0, 50.0)
+    cont_max = max(right_limit - cont_x0, 50.0)
     lines = _wrap_words_to_lines(new_text, first_max, cont_max, fontname, fontsize, font_obj=font_obj)
     if not lines:
         return
 
-    pad_rect = pymupdf.Rect(max(rect.x0 - 0.8, 0), max(rect.y0 - 0.6, 0), min(rect.x1 + 0.8, w), min(rect.y1 + 0.8, h))
+    pad_rect = pymupdf.Rect(
+        max(rect.x0 - 0.8, col_x0 + 0.2),
+        max(rect.y0 - 0.6, 0.0),
+        min(rect.x1 + 0.8, col_x1 - 0.2),
+        min(rect.y1 + 0.8, h),
+    )
     needed_height = len(lines) * line_height
     old_height = max(pad_rect.height, line_height)
     extra_needed = needed_height - old_height
 
-    # Case A: fits inside existing block height — simple clean in-place redact + redraw.
+    # Case A: fits inside existing block height — clean in-place redact + redraw strictly inside column.
     if extra_needed <= 2.5:
         page.add_redact_annot(pad_rect, fill=bg_color, cross_out=False)
         page.apply_redactions(images=0, graphics=0)
@@ -1108,22 +1210,22 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
             y += line_height
         return
 
-    # Case B: taller than original — vector slice-shift lower content downward.
+    # Case B: taller than original — shift ONLY this column's lower content downward.
+    # On two-column pages, the vertical divider and opposite column stay 100% untouched!
     shift_pt = extra_needed + 1.5
-    content_bottom = _page_content_bottom(page)
-    can_shift = (
-        _page_is_single_column_below(page, pad_rect.y1)
-        and (content_bottom + shift_pt <= h - 14)
-    )
+    col_bottom = _column_content_bottom(page, col_x0, col_x1) if is_two_col else _page_content_bottom(page)
+    can_shift = (col_bottom + shift_pt <= h - 14) and (is_two_col or _page_is_single_column_below(page, pad_rect.y1))
     if can_shift:
-        # Redact old block first on a snapshot copy so bands contain zero old text.
+        # Redact ONLY the old block inside this column on the snapshot copy.
         page.add_redact_annot(pad_rect, fill=bg_color, cross_out=False)
         page.apply_redactions(images=0, graphics=0)
         src_bytes = document.tobytes()
         orig_links = list(page.get_links())
         new_page = document.new_page(pno=page_number, width=w, height=h)
 
-        def _paste_band(src_rect: pymupdf.Rect, dst_rect: pymupdf.Rect) -> None:
+        def _paste_region(src_rect: pymupdf.Rect, dst_rect: pymupdf.Rect) -> None:
+            if src_rect.width <= 0.5 or src_rect.height <= 0.5:
+                return
             sdoc = pymupdf.open(stream=src_bytes, filetype="pdf")
             try:
                 sp = sdoc[page_number]
@@ -1131,7 +1233,11 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
                     sp.add_redact_annot(pymupdf.Rect(0, 0, w, src_rect.y0), fill=False, cross_out=False)
                 if src_rect.y1 < h - 0.5:
                     sp.add_redact_annot(pymupdf.Rect(0, src_rect.y1, w, h), fill=False, cross_out=False)
-                if src_rect.y0 > 0.5 or src_rect.y1 < h - 0.5:
+                if src_rect.x0 > 0.5:
+                    sp.add_redact_annot(pymupdf.Rect(0, 0, src_rect.x0, h), fill=False, cross_out=False)
+                if src_rect.x1 < w - 0.5:
+                    sp.add_redact_annot(pymupdf.Rect(src_rect.x1, 0, w, h), fill=False, cross_out=False)
+                if src_rect.y0 > 0.5 or src_rect.y1 < h - 0.5 or src_rect.x0 > 0.5 or src_rect.x1 < w - 0.5:
                     sp.apply_redactions(images=0, graphics=0)
                 new_page.show_pdf_page(dst_rect, sdoc, page_number, clip=src_rect)
             finally:
@@ -1139,10 +1245,19 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
 
         split_top = pad_rect.y0
         split_bot = pad_rect.y1
-        if split_top > 0.5:
-            _paste_band(pymupdf.Rect(0, 0, w, split_top), pymupdf.Rect(0, 0, w, split_top))
 
-        # Draw wrapped replacement block cleanly inside the opened space.
+        # Keep the opposite column and vertical divider 100% untouched.
+        if is_two_col:
+            if col_x0 > 0.5:
+                _paste_region(pymupdf.Rect(0, 0, col_x0, h), pymupdf.Rect(0, 0, col_x0, h))
+            if col_x1 < w - 0.5:
+                _paste_region(pymupdf.Rect(col_x1, 0, w, h), pymupdf.Rect(col_x1, 0, w, h))
+
+        # Copy the upper part of the edited column cleanly.
+        if split_top > 0.5:
+            _paste_region(pymupdf.Rect(col_x0, 0, col_x1, split_top), pymupdf.Rect(col_x0, 0, col_x1, split_top))
+
+        # Draw wrapped replacement block strictly inside the edited column.
         _ensure_page_font(new_page, fontname, font_source)
         y = first_baseline
         for idx, tline in enumerate(lines):
@@ -1150,12 +1265,12 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
             new_page.insert_text((lx, y), tline, fontname=fontname, fontsize=fontsize, color=color)
             y += line_height
 
-        # Shift everything below the old block downward.
+        # Shift ONLY this column's lower slice downward.
         tail_src_end = max(split_bot, h - shift_pt)
         if tail_src_end > split_bot:
-            _paste_band(
-                pymupdf.Rect(0, split_bot, w, tail_src_end),
-                pymupdf.Rect(0, split_bot + shift_pt, w, tail_src_end + shift_pt),
+            _paste_region(
+                pymupdf.Rect(col_x0, split_bot, col_x1, tail_src_end),
+                pymupdf.Rect(col_x0, split_bot + shift_pt, col_x1, tail_src_end + shift_pt),
             )
 
         for link in orig_links:
@@ -1163,24 +1278,25 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
             if fr is None:
                 continue
             r = pymupdf.Rect(fr)
-            if r.y0 >= split_bot - 1:
-                lc = dict(link)
+            in_col = (not is_two_col) or (r.x1 > col_x0 + 2 and r.x0 < col_x1 - 2)
+            lc = dict(link)
+            if in_col and r.y0 >= split_bot - 1:
                 lc["from"] = pymupdf.Rect(r.x0, r.y0 + shift_pt, r.x1, r.y1 + shift_pt)
-                try:
-                    new_page.insert_link(lc)
-                except Exception:
-                    pass
+            try:
+                new_page.insert_link(lc)
+            except Exception:
+                pass
 
         document.delete_page(page_number + 1)
         return
 
-    # Case C: page is too tight / multi-column to shift — gently scale down inside original rect.
+    # Case C: this column is full to the bottom — gently scale down strictly inside the column.
     chosen_size = fontsize
     chosen_lh = line_height
     chosen_lines = lines
-    for scale in (0.94, 0.88, 0.82, 0.76, 0.70):
-        cand_size = max(round(fontsize * scale, 2), 6.8)
-        cand_lh = max(cand_size * 1.08, cand_size + 0.8)
+    for scale in (0.94, 0.88, 0.84, 0.80):
+        cand_size = max(round(fontsize * scale, 2), 7.8)
+        cand_lh = max(cand_size * 1.12, cand_size + 1.0)
         cand_lines = _wrap_words_to_lines(new_text, first_max, cont_max, fontname, cand_size, font_obj=font_obj)
         chosen_size, chosen_lh, chosen_lines = cand_size, cand_lh, cand_lines
         if len(cand_lines) * cand_lh <= old_height + 2.5:
@@ -1246,9 +1362,13 @@ def _apply_pdf_summary_override(document, summary_override: str) -> None:
         lh = max(fontsize * 1.24, first_box.height)
         fontname, used_fb, fobj, fsrc = _pdf_font_info(document, page, reg_span, sample_text=text)
         bg = _sample_background_color(page, union)
-        right_lim = page.rect.width - max(36.0, first_box.x0)
+        col_x0, col_x1, is_two_col = _column_band_for_rect(page, union)
+        right_lim = (col_x1 - 7.0) if is_two_col else (page.rect.width - max(36.0, first_box.x0))
         plan = {
             "block_rect": union,
+            "col_x0": col_x0,
+            "col_x1": col_x1,
+            "is_two_col": is_two_col,
             "first_x0": first_box.x0,
             "cont_x0": first_box.x0,
             "right_limit": right_lim,

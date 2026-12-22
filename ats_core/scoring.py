@@ -107,7 +107,7 @@ SECTION_ALIASES = {
         "education & training", "education and training", "higher education",
     ],
     "skills": [
-        "skills", "technical skills", "core competencies", "technologies",
+        "skills", "technical skills", "technical skill", "core competencies", "technologies",
         "core skills", "tech stack", "technical competencies", "key skills",
         "relevant skills", "skills & tools", "skills and tools",
         "skills & technologies", "skills and technologies",

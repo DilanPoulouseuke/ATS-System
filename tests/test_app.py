@@ -1754,3 +1754,63 @@ def test_pdf_applies_longer_bullet_rewrite_and_summary_override():
     assert "Automated unit and integration testing" in text
     assert "Maintained APIs serving 1M daily users" in text
     assert "Docker, Kubernetes." in text
+
+
+def test_two_column_pdf_reflow_preserves_divider_and_other_column():
+    from ats_core.export import _detect_column_divider_x, tailor_pdf
+
+    divider_x = 215.0
+    pdf = pymupdf.open()
+    pg = pdf.new_page(width=595, height=842)
+    pg.insert_text((36, 52), "Pooja E", fontsize=16, fontname="tibo")
+    # Vertical divider line between left (Contact / Technical Skill / Education) and right (Work Experience).
+    pg.draw_line((divider_x, 70), (divider_x, 760), color=(0.2, 0.2, 0.2), width=0.8)
+
+    # Left column
+    pg.insert_text((36, 90), "Technical Skill", fontsize=12, fontname="tibo")
+    pg.insert_text((36, 112), "- Configured AWS SNS for messaging", fontsize=9.5, fontname="tiro")
+    pg.insert_text((36, 130), "- Managed AWS IAM security policies", fontsize=9.5, fontname="tiro")
+    pg.insert_text((36, 152), "Education", fontsize=12, fontname="tibo")
+    pg.insert_text((36, 170), "BE Electronics - 8.39 CGPA", fontsize=9.5, fontname="tiro")
+
+    # Right column
+    pg.insert_text((232, 90), "Work Experience", fontsize=12, fontname="tibo")
+    pg.insert_text((232, 112), "- Containerized internal HR apps with Docker", fontsize=9.5, fontname="tiro")
+    pg.insert_text((232, 130), "- Built Terraform IaC for AWS ECS services", fontsize=9.5, fontname="tiro")
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    # Confirm divider is detected automatically.
+    check_doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    assert abs((_detect_column_divider_x(check_doc[0]) or 0) - divider_x) < 2.0
+    check_doc.close()
+
+    longer_left = "Configured AWS SNS topics and subscriptions for reliable real-time messaging across microservices."
+    out_pdf, skipped = tailor_pdf(
+        pdf_bytes,
+        [],
+        rewrites=[("Configured AWS SNS for messaging", longer_left)],
+    )
+    assert skipped == []
+
+    doc = pymupdf.open(stream=out_pdf, filetype="pdf")
+    page = doc[0]
+    left_sns_x1 = 0.0
+    right_y_positions = {}
+    for b in page.get_text("dict")["blocks"]:
+        for l in b.get("lines", []):
+            txt = "".join(s["text"] for s in l.get("spans", [])).strip()
+            bx0, by0, bx1, _ = l["bbox"]
+            if "SNS" in txt or "subscriptions" in txt or "microservices" in txt:
+                left_sns_x1 = max(left_sns_x1, bx1)
+            if "Containerized" in txt:
+                right_y_positions["first"] = by0
+            if "Terraform" in txt:
+                right_y_positions["second"] = by0
+    doc.close()
+
+    # Left-column rewritten text MUST stay strictly left of the divider line.
+    assert 0 < left_sns_x1 < divider_x
+    # Right-column bullets MUST remain tightly spaced and untouched (~18pt apart, NOT torn apart!).
+    assert "first" in right_y_positions and "second" in right_y_positions
+    assert abs((right_y_positions["second"] - right_y_positions["first"]) - 18.0) < 3.0
