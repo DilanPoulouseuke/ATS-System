@@ -1287,3 +1287,285 @@ def test_pdf_visual_heading_boundary_stops_skills_at_unknown_section(client):
     assert options == ["Data Analytics &amp; Visualization", "Tools &amp; Frameworks"]
     assert "University" not in m.group(1)
     assert "SCHOLASTICS" not in m.group(1)
+
+
+def test_soft_skills_expansion_evidence_and_no_boilerplate_fp():
+    from ats_core.scoring import score
+    from ats_core.skills import find_skills
+    from ats_core.suggestions import analyze_writing
+
+    # Boilerplate words alone must no longer trigger Adaptability or Problem Solving.
+    noisy_jd = "Thrives in a fast-paced environment with ambiguity and strong analytical skills."
+    noisy_soft = find_skills(noisy_jd, "soft")
+    assert "Adaptability" not in noisy_soft
+    assert "Problem Solving" not in noisy_soft
+
+    # New soft skills + evidence snippets + missing-skill bullet coaching tips.
+    jd = (
+        "Hiring a Data Analyst. Must have SQL and Python, strong attention to detail, "
+        "data storytelling, documentation, and stakeholder management skills. "
+        "Present insights to leadership."
+    )
+    resume = "\n".join([
+        "Alex Rivera",
+        "alex@example.com | +1 415-555-0199",
+        "Experience",
+        "- Built SQL and Python pipelines with rigorous data accuracy checks for finance teams",
+        "- Delivered clear executive presentations summarizing monthly KPIs",
+        "Education",
+        "B.Sc. Data Science",
+        "Skills",
+        "SQL, Python",
+    ])
+    res = score(resume, jd, contact_info(resume), analyze_writing(resume))
+    assert "Attention to Detail" in res["soft_found"]
+    assert "Presentation" in res["soft_found"]
+    assert "Data Storytelling" in res["soft_missing"]
+    assert "Documentation" in res["soft_missing"]
+    assert "Attention to Detail" in res["soft_evidence"]
+    assert "Data Storytelling" in res["soft_tips"]
+
+
+def test_jd_keywords_ignore_benefits_keep_adjacent_bigrams_and_stem():
+    from ats_core.scoring import jd_keyword_details, keyword_coverage
+
+    jd = (
+        "Requirements\n"
+        "- Design data governance and data governance policies across analytics warehouses.\n"
+        "- Optimize reporting automation and automate dashboards for finance leadership.\n"
+        "- Write efficient database queries and optimize query performance.\n"
+        "Benefits\n"
+        "- Competitive dental, vision, medical insurance, paid vacation, equal opportunity employer.\n"
+    )
+    details = jd_keyword_details(jd)
+    terms = [d["term"] for d in details]
+    meta = {d["term"]: d for d in details}
+
+    assert "data governance" in terms
+    assert meta["data governance"]["priority"] == "required"
+    assert not any(bad in terms for bad in ("dental", "vision", "vacation", "medical"))
+
+    found, missing = keyword_coverage(
+        "Implemented strong data governance controls, automated financial reporting, and tuned SQL query latency.",
+        jd,
+    )
+    assert "data governance" in found
+    assert any("automat" in k for k in found)
+    assert any("quer" in k for k in found)
+
+
+def test_typed_jd_highlighter_ui_filters_and_tooltips(client):
+    from ats_core.scoring import highlight_jd
+
+    jd_text = (
+        "Requirements\n"
+        "We need Python, SQL, and Docker experience. Strong data storytelling and documentation.\n"
+        "Responsible for reporting automation and reporting automation reviews."
+    )
+    segs = highlight_jd(
+        jd_text,
+        ["Python", "SQL"],
+        ["Docker"],
+        ["reporting automation"],
+        [],
+        found_soft=[],
+        missing_soft=["Data Storytelling", "Documentation"],
+        skills_only=["SQL"],
+        kw_meta={"reporting automation": {"count": 2, "priority": "required"}},
+    )
+    assert "".join(s["text"] for s in segs) == jd_text
+
+    by_term = {(s["term"] or "").lower(): s for s in segs if s["status"]}
+    assert by_term["python"]["kind"] == "hard" and by_term["python"]["status"] == "ok"
+    assert by_term["sql"]["kind"] == "hard" and by_term["sql"]["status"] == "warn"
+    assert by_term["docker"]["kind"] == "hard" and by_term["docker"]["status"] == "bad"
+    assert by_term["data storytelling"]["kind"] == "soft" and by_term["data storytelling"]["status"] == "bad"
+    assert by_term["reporting automation"]["kind"] == "keyword"
+    assert "Required ×2" in (by_term["reporting automation"]["tooltip"] or "")
+
+    # Verify interactive filter pills, expand toggle, coaching tips, and click-to-jump render.
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (make_docx(), "r.docx"), "job_description": JD + " Requires attention to detail and documentation."},
+        content_type="multipart/form-data",
+    )
+    html = client.get(r.headers["Location"]).get_data(as_text=True)
+    assert 'data-hl-filter="all"' in html
+    assert 'data-hl-filter="bad"' in html
+    assert 'data-hl-filter="hard"' in html
+    assert 'data-hl-filter="soft"' in html
+    assert 'data-hl-filter="keyword"' in html
+    assert 'id="jd-expand-btn"' in html
+    assert "data-jump-term=" in html
+    assert "How to show missing soft skills truthfully" in html
+
+
+def test_ai_status_and_unconfigured_auto_edit(client, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv("ATS_AI_PROVIDER", "auto")
+
+    status_resp = client.get("/api/ai/status")
+    assert status_resp.status_code == 200
+    data = status_resp.get_json()
+    assert data["available"] is False
+    assert data["provider"] is None
+
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (make_docx(), "r.docx"), "job_description": JD},
+        content_type="multipart/form-data",
+    )
+    token = r.headers["Location"].rsplit("/", 1)[1]
+    html = client.get(r.headers["Location"]).get_data(as_text=True)
+    assert "Offline mode active." in html
+
+    err = client.post(f"/results/{token}/auto-edit", data={"add": ["Kubernetes"]})
+    assert err.status_code == 503
+    assert "API key" in err.get_json()["error"]
+
+
+def test_ai_auto_edit_gemini_mock_and_export_flow(client, monkeypatch):
+    import json
+    import sys
+    import types
+    import ats_core.ai_editor as ai_mod
+
+    monkeypatch.setenv("ATS_AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-secret-key-never-leak")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-4-hydrogen")
+
+    captured = {}
+
+    class FakeInteractions:
+        def create(self, **kwargs):
+            captured.update(kwargs)
+            payload = {
+                "skill_placements": [
+                    {"skill": "Kubernetes", "target_key": "group:0", "reason": "Matches technical stack"},
+                    {"skill": "Kubernetes", "target_key": "group:99", "reason": "Invalid target"},
+                    {"skill": "FakeSkill", "target_key": "group:0", "reason": "Not requested"},
+                ],
+                "bullet_rewrites": [
+                    {
+                        "original": "Responsible for developing Flask REST APIs serving 2M requests per day",
+                        "replacement": "Engineered Flask REST APIs serving 2M daily requests",
+                        "reason": "Stronger action verb and tighter phrasing",
+                    },
+                    {
+                        "original": "Hallucinated bullet not in resume at all",
+                        "replacement": "Invented metric by 999%",
+                        "reason": "Should be dropped by validator",
+                    },
+                ],
+                "summary_note": "Routed Kubernetes to Technical Skills and tightened 1 bullet.",
+            }
+            return types.SimpleNamespace(output_text=json.dumps(payload))
+
+    class FakeClient:
+        def __init__(self, api_key=None):
+            captured["api_key"] = api_key
+            self.interactions = FakeInteractions()
+
+    fake_google = types.ModuleType("google")
+    fake_genai = types.ModuleType("google.genai")
+    fake_genai.Client = FakeClient
+    fake_google.genai = fake_genai
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+    # Status must report available without leaking the API key.
+    st = client.get("/api/ai/status").get_json()
+    assert st["available"] is True and st["provider"] == "gemini"
+    assert "test-secret-key" not in json.dumps(st)
+
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (make_docx(), "r.docx"), "job_description": JD},
+        content_type="multipart/form-data",
+    )
+    token = r.headers["Location"].rsplit("/", 1)[1]
+
+    plan_resp = client.post(f"/results/{token}/auto-edit", data={"add": ["Kubernetes"]})
+    assert plan_resp.status_code == 200
+    plan = plan_resp.get_json()
+    assert captured["model"] == "gemini-4-hydrogen"
+    assert captured["store"] is False
+    assert captured["response_format"]["mime_type"] == "application/json"
+    # Invalid target keys and hallucinated bullets must be stripped.
+    assert "FakeSkill" not in plan["skill_placements"]
+    assert plan["skill_placements"]["Kubernetes"] == "group:0"
+    assert len(plan["bullet_rewrites"]) == 1
+    assert plan["bullet_rewrites"][0]["replacement"] == "Engineered Flask REST APIs serving 2M daily requests"
+
+    # Applying the checked AI rewrite on export must update the DOCX cleanly.
+    dl = client.post(
+        f"/download/{token}/resume",
+        data={
+            "add": ["Kubernetes"],
+            "skill_mode": "append",
+            "placement_Kubernetes": "group:0",
+            "has_rewrite_controls": "1",
+            "ai_rewrite": ["0"],
+        },
+    )
+    assert dl.status_code == 200
+    out_doc = docx.Document(io.BytesIO(dl.data))
+    out_text = "\n".join(p.text for p in out_doc.paragraphs)
+    assert "Engineered Flask REST APIs serving 2M daily requests" in out_text
+    assert "Kubernetes" in out_text
+
+    # Clearing removes persisted AI edits.
+    clr = client.post(f"/results/{token}/auto-edit", data={"clear": "1"})
+    assert clr.status_code == 200 and clr.get_json()["cleared"] is True
+
+
+def test_ai_auto_edit_openai_compatible_mock(client, monkeypatch):
+    import json
+    import ats_core.ai_editor as ai_mod
+
+    monkeypatch.setenv("ATS_AI_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:11434/v1")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_MODEL", "llama3.1")
+
+    called = {}
+
+    def fake_post(url, payload, api_key):
+        called["url"] = url
+        called["model"] = payload["model"]
+        called["api_key"] = api_key
+        content = json.dumps({
+            "skill_placements": [{"skill": "Kubernetes", "target_key": "group:0", "reason": "Core stack"}],
+            "bullet_rewrites": [
+                {
+                    "original": "Worked on Docker deployments to AWS",
+                    "replacement": "Automated Docker deployments to AWS",
+                    "reason": "Action-verb lead",
+                }
+            ],
+            "summary_note": "Updated 1 bullet via custom endpoint.",
+        })
+        return {"choices": [{"message": {"content": content}}]}
+
+    monkeypatch.setattr(ai_mod, "_post_openai_json", fake_post)
+
+    # Localhost OpenAI-compatible URL works without an API key (Ollama/LM Studio).
+    st = client.get("/api/ai/status").get_json()
+    assert st["available"] is True and st["provider"] == "openai" and st["model"] == "llama3.1"
+
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (make_docx(), "r.docx"), "job_description": JD},
+        content_type="multipart/form-data",
+    )
+    token = r.headers["Location"].rsplit("/", 1)[1]
+
+    api_resp = client.post(f"/api/auto-edit/{token}", json={"add": ["Kubernetes"]})
+    assert api_resp.status_code == 200
+    assert called["url"] == "http://127.0.0.1:11434/v1/chat/completions"
+    assert called["api_key"] is None
+    plan = api_resp.get_json()
+    assert plan["skill_placements"]["Kubernetes"] == "group:0"
+    assert plan["bullet_rewrites"][0]["replacement"] == "Automated Docker deployments to AWS"

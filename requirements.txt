@@ -4,3 +4,5 @@ pdfplumber>=0.11
 python-docx>=1.1
 scikit-learn>=1.5
 pymupdf>=1.24
+# Optional: enable Gemini Automatic editing mode (set GEMINI_API_KEY in .env)
+# google-genai>=3.8.0

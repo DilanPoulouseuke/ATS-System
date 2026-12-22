@@ -8,6 +8,7 @@ _DATA = json.loads(_DATA_PATH.read_text(encoding="utf-8"))
 
 _CASE_SENSITIVE_NAMES = set(_DATA.get("case_sensitive_names", []))
 SOFT_SKILLS = dict(_DATA["soft_skills"])
+SOFT_SKILL_TIPS = dict(_DATA.get("soft_skill_tips", {}))
 
 # Build full hard-skills dictionary including pack-specific extra skills.
 HARD_SKILLS = dict(_DATA["hard_skills"])
@@ -90,6 +91,11 @@ _SKILL_CATEGORY_MAP = {
 def get_skill_categories() -> dict[str, str]:
     """Return canonical skill -> category role mapping."""
     return dict(_SKILL_CATEGORY_MAP)
+
+
+def get_soft_skill_tips() -> dict[str, str]:
+    """Return concise resume-bullet coaching hints for soft skills."""
+    return dict(SOFT_SKILL_TIPS)
 
 
 def _pattern(alias: str, case_sensitive: bool = False) -> re.Pattern:

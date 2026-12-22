@@ -1,6 +1,6 @@
 # ATS Resume Analyzer
 
-Upload a resume (`PDF`/`DOCX`/`TXT`) + paste a job description to get a transparent 0-100 score, gap analysis, JD keyword highlighting, and ATS layout checks. Download your tailored resume in its original format, or export a clean single-column **ATS-safe DOCX** fallback for complex PDFs. Fully offline: no API keys, no external calls.
+Upload a resume (`PDF`/`DOCX`/`TXT`) + paste a job description to get a transparent 0-100 score, gap analysis, JD keyword highlighting, and ATS layout checks. Download your tailored resume in its original format, or export a clean single-column **ATS-safe DOCX** fallback for complex PDFs. Offline by default (no API keys required), with optional **Automatic mode (AI)** via Gemini or any OpenAI-compatible endpoint.
 
 ## Run
     pip install -r requirements.txt
@@ -38,6 +38,14 @@ Checks that don't apply to a given JD are dropped and the weights re-normalised.
 - **JD keyword highlighter**: XSS-safe inline highlighting of matched vs missing skills and keywords
 - **Local history, dark mode & print view**: stored strictly in the browser
 - **Offline JSON API**: `GET /api/skills`, `POST /api/analyze`, `POST /api/tailor/<token>`
+- **Optional Automatic mode (AI)**: `GET /api/ai/status`, `POST /results/<token>/auto-edit`, `POST /api/auto-edit/<token>`
+
+### Optional Automatic Mode (API)
+The app stays **100% offline** unless you configure a provider via environment variables or a local `.env` file (copy `.env.example` to `.env`, which is already gitignored):
+- **Gemini (default)**: install `pip install -U google-genai` and set `GEMINI_API_KEY=...` (default model: `gemini-4-hydrogen`). Uses `store=False` so resumes are not retained by the API.
+- **OpenAI-compatible endpoint**: set `OPENAI_BASE_URL`, `OPENAI_API_KEY` (optional for localhost Ollama/LM Studio), and `OPENAI_MODEL`.
+
+Automatic mode auto-selects the best detected Skills subheadings and suggests factual bullet rewrites in a reviewable diff before download. It never invents employers, dates, metrics, or Education/Certifications edits.
 
 ## Security & Privacy
 Uploads are parsed from a temp file that is deleted immediately. Source files and analysis results are retained in `RESULT_DIR` for 1 hour and automatically purged. CSRF protection and security headers (`CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`) are enabled by default.

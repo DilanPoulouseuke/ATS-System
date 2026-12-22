@@ -5,7 +5,14 @@ from collections import Counter
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-from .skills import find_skills, parse_custom_skills, skill_patterns_for, skill_phrases, skill_words
+from .skills import (
+    find_skills,
+    get_soft_skill_tips,
+    parse_custom_skills,
+    skill_patterns_for,
+    skill_phrases,
+    skill_words,
+)
 
 # JD filler that survives stop-word removal but says nothing about fit.
 BOILERPLATE = {
@@ -18,9 +25,40 @@ BOILERPLATE = {
     "degree", "bachelor", "master", "understanding", "familiarity", "proficiency", "hands",
     "hiring", "build", "write", "deploy", "deploying", "building", "writing", "seeking", "responsible",
     "collaborate", "product", "engineer", "developer", "pipelines", "apis", "tests",
+    # Extra JD boilerplate (hiring/benefits/filler adjectives & adverbs)
+    "ideal", "bonus", "remote", "hybrid", "onsite", "full", "time", "part", "competitive",
+    "culture", "inclusive", "diverse", "diversity", "equity", "dental", "vision", "medical",
+    "health", "insurance", "vacation", "pto", "paid", "apply", "please", "day", "days",
+    "week", "weeks", "month", "months", "level", "senior", "junior", "staff", "lead",
+    "equivalent", "relevant", "demonstrated", "proven", "track", "record", "passionate",
+    "exciting", "fast", "paced", "closely", "effectively", "independently", "successfully",
+    "also", "may", "can", "per", "high", "low", "end", "best", "key", "core", "real", "world",
+    "who", "what", "why", "our", "your", "their", "them", "you", "we", "us", "they", "this",
+    "that", "with", "from", "into", "about", "more", "most", "both", "such", "other", "all",
+    "any", "non", "minimum", "basic", "nice", "have", "bring", "offer", "values", "mission",
+    "benefits", "perks", "compensation", "package", "stipend", "allowance", "flexible",
+    "location", "locations", "status", "disability", "veteran", "religion", "gender", "race",
+    "orientation", "protected", "affirmative", "action", "eeo", "applicant", "applicants",
 }
+_JD_IGNORE_HEADINGS = (
+    "about us", "about the company", "benefits", "what we offer", "perks",
+    "compensation", "equal opportunity", "eeo", "diversity", "inclusion",
+    "how to apply", "why join", "our culture", "company overview", "disclaimer",
+)
+_JD_REQUIRED_HEADINGS = (
+    "requirements", "qualifications", "must have", "must-have", "required",
+    "what you'll bring", "what you bring", "minimum qualifications",
+    "basic qualifications", "responsibilities", "what you'll do", "what you will do",
+    "core responsibilities", "key responsibilities",
+)
+_JD_PREFERRED_HEADINGS = (
+    "preferred", "nice to have", "nice-to-have", "bonus", "plus",
+    "preferred qualifications", "additional qualifications", "good to have",
+)
 _SKILL_WORDS = skill_words()
 _SKILL_PHRASES = skill_phrases()
+_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9+#.\-]*[A-Za-z0-9+#]|[A-Za-z]")
+_CLAUSE_SPLIT_RE = re.compile(r"[\n\r.!?;:()\[\]{}•▪●◦|]+|,\s+")
 SECTION_ALIASES = {
     "experience": [
         "experience", "work experience", "professional experience", "employment",
@@ -68,38 +106,175 @@ _DEGREE_LEVELS = [
 ]
 
 
+_MORPH_SUFFIXES = (
+    "izations", "isations", "ization", "isation", "ational", "ication",
+    "fulness", "iveness", "ements", "ations", "itions", "utions",
+    "ement", "ation", "ition", "ution", "izing", "ising", "izing",
+    "ators", "ators", "ments", "ances", "ences", "ables", "ibles",
+    "ities", "ized", "ised", "ment", "ness", "ance", "ence", "able", "ible",
+    "ator", "tion", "sion", "ing", "ers", "ied", "ies", "ed", "es", "ly", "s",
+)
+_ROOT_ALIASES = {
+    "analy": "analy", "analys": "analy", "analyz": "analy", "analyt": "analy", "analytic": "analy", "analytics": "analy",
+    "visual": "visual", "visualiz": "visual", "visualis": "visual", "visuals": "visual",
+    "automat": "automat", "autom": "automat", "automatic": "automat",
+    "optimiz": "optim", "optimis": "optim", "optim": "optim", "optimal": "optim",
+    "collaborat": "collabor", "collabor": "collabor",
+    "quer": "query", "query": "query", "queri": "query",
+    "govern": "govern", "governanc": "govern",
+    "reliab": "reliab", "reliabil": "reliab",
+    "standard": "standard", "standardiz": "standard", "standardis": "standard",
+    "architect": "architect", "architectur": "architect", "architectural": "architect",
+    "strat": "strateg", "strateg": "strateg", "strategic": "strateg", "strategy": "strateg",
+}
+
+
 def _stem(w: str) -> str:
-    for suf in ("ing", "ed", "es", "s"):
-        if w.endswith(suf) and len(w) - len(suf) >= 4:
-            return w[: -len(suf)]
-    return w
+    w = (w or "").lower().strip(".-")
+    if len(w) <= 3:
+        return w
+    if w.endswith("ies") and len(w) >= 5:
+        w = w[:-3] + "y"
+    elif w.endswith("ied") and len(w) >= 5:
+        w = w[:-3] + "y"
+    else:
+        for suf in _MORPH_SUFFIXES:
+            if w.endswith(suf) and len(w) - len(suf) >= 4:
+                w = w[: -len(suf)]
+                break
+    return _ROOT_ALIASES.get(w, w)
 
 
 def _tokens(text: str):
-    return re.findall(r"[a-z][a-z0-9+#.\-]*[a-z0-9+#]|[a-z]", text.lower())
+    return [m.group(0).lower() for m in _WORD_RE.finditer(text or "")]
 
 
-def jd_keywords(job_text: str, top_n: int = 25):
-    """Most important non-generic JD terms (uni + bigrams) ranked by frequency."""
-    toks = [t.strip(".-") for t in _tokens(job_text)]
-    toks = [t for t in toks if t and t not in ENGLISH_STOP_WORDS and t not in BOILERPLATE and t not in _SKILL_WORDS and len(t) > 2]
-    counts = Counter(toks)
-    for a, b in zip(toks, toks[1:]):
-        phrase = f"{a} {b}"
-        if phrase not in _SKILL_PHRASES:
-            counts[phrase] += 1
-    # bigrams only count if they repeat, otherwise they just duplicate their unigrams
-    ranked = [(k, v) for k, v in counts.items() if " " not in k or v >= 2]
-    ranked.sort(key=lambda kv: (-kv[1], -len(kv[0])))
-    out, seen = [], set()
-    for term, _ in ranked:
-        if any(w in seen for w in term.split()) and " " not in term:
-            continue  # unigram already covered by a chosen bigram
-        out.append(term)
-        seen.update(term.split())
+def _split_jd_sections(job_text: str) -> list[tuple[str, str]]:
+    """Classify JD lines into ('required' | 'preferred' | 'general' | 'ignore', text)."""
+    buckets: list[tuple[str, str]] = []
+    current = "general"
+    for line in (job_text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        low = re.sub(r"[:\-\–\—•*]+$", "", s.lower()).strip()
+        low = re.sub(r"^[•*\-\–\—\s]+", "", low)
+        if len(low) <= 48 and len(low.split()) <= 6:
+            if any(h in low for h in _JD_IGNORE_HEADINGS):
+                current = "ignore"
+                continue
+            if any(h in low for h in _JD_REQUIRED_HEADINGS):
+                current = "required"
+                continue
+            if any(h in low for h in _JD_PREFERRED_HEADINGS):
+                current = "preferred"
+                continue
+        if current != "ignore":
+            buckets.append((current, s))
+    return buckets
+
+
+def _is_valid_unigram(tok: str) -> bool:
+    return (
+        len(tok) > 2
+        and tok not in ENGLISH_STOP_WORDS
+        and tok not in BOILERPLATE
+        and tok not in _SKILL_WORDS
+        and not tok.isdigit()
+    )
+
+
+def _is_valid_bigram_part(tok: str) -> bool:
+    return (
+        len(tok) > 2
+        and tok not in ENGLISH_STOP_WORDS
+        and tok not in BOILERPLATE
+        and not tok.isdigit()
+    )
+
+
+def jd_keyword_details(job_text: str, top_n: int = 25) -> list[dict]:
+    """Extract ranked JD keywords (adjacent bigrams + unigrams) with frequency & section priority."""
+    buckets = _split_jd_sections(job_text)
+    if not buckets:
+        buckets = [("general", job_text or "")]
+
+    raw_counts: Counter = Counter()
+    weighted_scores: dict[str, float] = {}
+    priority_seen: dict[str, str] = {}
+    canonical_display: dict[str, str] = {}
+
+    def _record(term: str, weight: float, bucket: str, display: str | None = None):
+        raw_counts[term] += 1
+        weighted_scores[term] = weighted_scores.get(term, 0.0) + weight
+        prev = priority_seen.get(term)
+        if bucket == "required" or prev is None or (prev == "preferred" and bucket == "general"):
+            priority_seen[term] = bucket
+        canonical_display.setdefault(term, display or term)
+
+    for bucket, line in buckets:
+        weight = 1.6 if bucket == "required" else (0.9 if bucket == "preferred" else 1.0)
+        for clause in _CLAUSE_SPLIT_RE.split(line):
+            raw_toks = [t.strip(".-") for t in _tokens(clause)]
+            raw_toks = [t for t in raw_toks if t]
+            if not raw_toks:
+                continue
+            for t in raw_toks:
+                if _is_valid_unigram(t):
+                    _record(t, weight, bucket, t)
+            # Build bigrams STRICTLY from adjacent original tokens inside the same clause.
+            for a, b in zip(raw_toks, raw_toks[1:]):
+                if not (_is_valid_bigram_part(a) and _is_valid_bigram_part(b)):
+                    continue
+                if a == b:
+                    continue
+                phrase = f"{a} {b}"
+                if phrase in _SKILL_PHRASES:
+                    continue
+                # Skip bigrams made solely of single-word taxonomy skills (already scored as hard/soft skills).
+                if a in _SKILL_WORDS and b in _SKILL_WORDS:
+                    continue
+                _record(phrase, weight * 1.15, bucket, phrase)
+
+    # Deduplicate morphological variants (keep the most frequent surface form).
+    stem_groups: dict[str, list[str]] = {}
+    for term in raw_counts:
+        if " " not in term:
+            s_key = _stem(term)
+        else:
+            s_key = " ".join(_stem(p) for p in term.split())
+        stem_groups.setdefault(s_key, []).append(term)
+
+    aggregated = []
+    for s_key, forms in stem_groups.items():
+        total_raw = sum(raw_counts[f] for f in forms)
+        is_bigram = " " in s_key
+        if is_bigram and total_raw < 2:
+            continue
+        best_form = max(forms, key=lambda f: (raw_counts[f], len(f)))
+        total_weight = sum(weighted_scores[f] for f in forms)
+        prio = "required" if any(priority_seen[f] == "required" for f in forms) else (
+            "general" if any(priority_seen[f] == "general" for f in forms) else "preferred"
+        )
+        aggregated.append((best_form, total_raw, total_weight, prio, is_bigram))
+
+    aggregated.sort(key=lambda item: (-item[2], -item[1], -int(item[4]), -len(item[0])))
+
+    out, seen_stems = [], set()
+    for term, count, _, prio, is_bigram in aggregated:
+        parts = [_stem(w) for w in term.split()]
+        if not is_bigram and parts[0] in seen_stems:
+            continue
+        out.append({"term": term, "count": count, "priority": prio, "stem": " ".join(parts)})
+        seen_stems.update(parts)
         if len(out) >= top_n:
             break
     return out
+
+
+def jd_keywords(job_text: str, top_n: int = 25):
+    """Most important non-generic JD terms (adjacent bigrams + unigrams) ranked by priority & frequency."""
+    return [item["term"] for item in jd_keyword_details(job_text, top_n=top_n)]
 
 
 def keyword_coverage(resume_text: str, job_text: str):
@@ -175,51 +350,119 @@ def extract_sections(text: str) -> dict[str, str]:
     return {k: "\n".join(v).strip() for k, v in sections.items()}
 
 
-def highlight_jd(job_text: str, found_skills, missing_skills, found_kw, missing_kw) -> list[dict]:
-    """Build XSS-safe highlighted segments for the job description text."""
+def _find_keyword_spans(job_text: str, terms, status: str, kw_meta: dict | None = None) -> list[tuple]:
+    """Match keyword phrases in job_text using the exact same tokenizer & stemmer as keyword_coverage()."""
+    if not terms or not job_text:
+        return []
+    matches = list(_WORD_RE.finditer(job_text))
+    toks = [m.group(0) for m in matches]
+    stems = [_stem(t) for t in toks]
+    out = []
+    meta_map = kw_meta or {}
+
+    for term in terms:
+        parts = [_stem(w) for w in term.split()]
+        n = len(parts)
+        if not n or n > len(stems):
+            continue
+        info = meta_map.get(term) or {}
+        prio = info.get("priority", "general")
+        cnt = info.get("count")
+        detail = f"Keyword · {'Matched' if status == 'ok' else 'Missing'}"
+        if prio == "required":
+            detail += " · Required"
+        elif prio == "preferred":
+            detail += " · Preferred"
+        if cnt and cnt > 1:
+            detail += f" ×{cnt}"
+
+        for i in range(len(stems) - n + 1):
+            if stems[i:i + n] == parts:
+                start = matches[i].start()
+                end = matches[i + n - 1].end()
+                # For multi-word keywords, ensure no sentence punctuation splits them.
+                if n > 1 and re.search(r"[\n\r.!?;:]", job_text[start:end]):
+                    continue
+                out.append((start, end, status, "keyword", term, detail))
+    return out
+
+
+def highlight_jd(
+    job_text: str,
+    found_skills,
+    missing_skills,
+    found_kw,
+    missing_kw,
+    *,
+    found_soft=None,
+    missing_soft=None,
+    skills_only=None,
+    kw_meta=None,
+) -> list[dict]:
+    """Build XSS-safe, typed highlighted segments for the job description text.
+
+    Each segment includes text, status ('ok' | 'warn' | 'bad' | None),
+    kind ('hard' | 'soft' | 'keyword' | None), canonical term, and tooltip.
+    """
     if not job_text:
         return []
-    spans: list[tuple[int, int, str]] = []
+    spans: list[tuple[int, int, str, str, str, str]] = []
+    soft_found_set = set(found_soft or ())
+    soft_missing_set = set(missing_soft or ())
+    skills_only_set = set(skills_only or ())
 
-    def _add_matches(patterns, status: str):
-        for pat in patterns:
-            for m in pat.finditer(job_text):
-                if m.start() < m.end():
-                    spans.append((m.start(), m.end(), status))
+    def _add_skill_matches(names, status: str, default_kind: str):
+        pats_by_name = skill_patterns_for(names)
+        for name, pats in pats_by_name.items():
+            kind = "soft" if (name in soft_found_set or name in soft_missing_set) else default_kind
+            eff_status = status
+            if kind == "hard" and status == "ok" and name in skills_only_set:
+                eff_status = "warn"
+                tip = f"Hard skill ({name}) · Listed in Skills only — consider proving in a bullet"
+            elif kind == "hard":
+                tip = f"Hard skill ({name}) · {'Matched' if eff_status == 'ok' else 'Missing — add to Skills if you have it'}"
+            else:
+                tip = f"Soft skill ({name}) · {'Matched' if eff_status == 'ok' else 'Missing — weave into an Experience bullet'}"
+            for pat in pats:
+                for m in pat.finditer(job_text):
+                    if m.start() < m.end():
+                        spans.append((m.start(), m.end(), eff_status, kind, name, tip))
 
-    found_pats = [p for pats in skill_patterns_for(found_skills).values() for p in pats]
-    missing_pats = [p for pats in skill_patterns_for(missing_skills).values() for p in pats]
-    _add_matches(missing_pats, "bad")
-    _add_matches(found_pats, "ok")
+    # Separate hard vs soft if caller passed them combined in found_skills/missing_skills.
+    hard_found_names = [s for s in (found_skills or ()) if s not in soft_found_set]
+    hard_missing_names = [s for s in (missing_skills or ()) if s not in soft_missing_set]
+    all_soft_found = list(dict.fromkeys(list(found_soft or ()) + [s for s in (found_skills or ()) if s in soft_found_set]))
+    all_soft_missing = list(dict.fromkeys(list(missing_soft or ()) + [s for s in (missing_skills or ()) if s in soft_missing_set]))
 
-    def _kw_pattern(term: str) -> re.Pattern:
-        parts = [re.escape(w) for w in term.split()]
-        if len(parts) == 1:
-            return re.compile(r"(?<![A-Za-z0-9+#])" + parts[0] + r"(?:s|es|ed|ing)?(?![A-Za-z0-9+#])", re.I)
-        return re.compile(r"(?<![A-Za-z0-9+#])" + r"\s+".join(parts) + r"(?:s|es|ed|ing)?(?![A-Za-z0-9+#])", re.I)
+    _add_skill_matches(hard_missing_names, "bad", "hard")
+    _add_skill_matches(hard_found_names, "ok", "hard")
+    _add_skill_matches(all_soft_missing, "bad", "soft")
+    _add_skill_matches(all_soft_found, "ok", "soft")
 
-    _add_matches([_kw_pattern(k) for k in missing_kw], "bad")
-    _add_matches([_kw_pattern(k) for k in found_kw], "ok")
+    spans.extend(_find_keyword_spans(job_text, missing_kw, "bad", kw_meta=kw_meta))
+    spans.extend(_find_keyword_spans(job_text, found_kw, "ok", kw_meta=kw_meta))
 
-    # Prefer longer spans and "ok" on ties to avoid splitting a matched phrase.
-    spans.sort(key=lambda item: (item[0], -(item[1] - item[0]), 0 if item[2] == "ok" else 1))
+    # Prefer longer spans, then hard > soft > keyword, then ok/warn over bad.
+    kind_rank = {"hard": 0, "soft": 1, "keyword": 2}
+    status_rank = {"ok": 0, "warn": 1, "bad": 2}
+    spans.sort(key=lambda item: (item[0], -(item[1] - item[0]), kind_rank.get(item[3], 3), status_rank.get(item[2], 3)))
     merged = []
     cursor = 0
-    for start, end, status in spans:
+    for start, end, status, kind, term, tip in spans:
         if start < cursor:
             continue
-        merged.append((start, end, status))
+        merged.append((start, end, status, kind, term, tip))
         cursor = end
 
     segments = []
     pos = 0
-    for start, end, status in merged:
+    for start, end, status, kind, term, tip in merged:
         if start > pos:
-            segments.append({"text": job_text[pos:start], "status": None})
-        segments.append({"text": job_text[start:end], "status": status})
+            segments.append({"text": job_text[pos:start], "status": None, "kind": None, "term": None, "tooltip": None})
+        segments.append({"text": job_text[start:end], "status": status, "kind": kind, "term": term, "tooltip": tip})
         pos = end
     if pos < len(job_text):
-        segments.append({"text": job_text[pos:], "status": None})
+        segments.append({"text": job_text[pos:], "status": None, "kind": None, "term": None, "tooltip": None})
     return segments
 
 
@@ -289,6 +532,11 @@ def score(
     rs_hard = find_skills(resume_text, "hard", pack=skill_pack, custom_skills=custom_list)
     jd_soft, rs_soft = find_skills(job_text, "soft"), find_skills(resume_text, "soft")
     found_kw, missing_kw = keyword_coverage(resume_text, job_text)
+    kw_details = jd_keyword_details(job_text)
+    kw_meta = {
+        item["term"]: {"count": item["count"], "priority": item["priority"]}
+        for item in kw_details
+    }
     sim = similarity(resume_text, job_text)
     sections = detect_sections(resume_text)
     section_bodies = extract_sections(resume_text)
@@ -323,6 +571,26 @@ def score(
                 hard_demonstrated.append(name)
     else:
         hard_demonstrated = list(hard_found)
+
+    soft_found = sorted(jd_soft & rs_soft)
+    soft_missing = sorted(jd_soft - rs_soft)
+    soft_pats = skill_patterns_for(soft_found)
+    soft_demonstrated, soft_skills_only = [], []
+    soft_evidence: dict[str, str] = {}
+    resume_lines_clean = [l.strip() for l in resume_text.splitlines() if l.strip()]
+    for name in soft_found:
+        pats = soft_pats[name]
+        in_ev = any(p.search(evidence_text) for p in pats) if evidence_text else False
+        in_sk = any(p.search(skills_text) for p in pats) if skills_text else False
+        if in_ev or not in_sk:
+            soft_demonstrated.append(name)
+        else:
+            soft_skills_only.append(name)
+        snippet = next((l for l in resume_lines_clean if any(p.search(l) for p in pats)), None)
+        if snippet:
+            soft_evidence[name] = (snippet[:110] + "…") if len(snippet) > 110 else snippet
+    all_soft_tips = get_soft_skill_tips()
+    soft_tips = {name: all_soft_tips[name] for name in soft_missing if name in all_soft_tips}
 
     custom_found = sorted(s for s in custom_list if s in rs_hard)
     custom_missing = sorted(s for s in custom_list if s not in rs_hard)
@@ -366,10 +634,13 @@ def score(
         "breakdown": breakdown,
         "hard_found": hard_found, "hard_missing": hard_missing,
         "hard_demonstrated": hard_demonstrated, "hard_skills_only": hard_skills_only,
-        "soft_found": sorted(jd_soft & rs_soft), "soft_missing": sorted(jd_soft - rs_soft),
+        "soft_found": soft_found, "soft_missing": soft_missing,
+        "soft_demonstrated": soft_demonstrated, "soft_skills_only": soft_skills_only,
+        "soft_evidence": soft_evidence, "soft_tips": soft_tips,
         "custom_found": custom_found, "custom_missing": custom_missing,
         "skill_pack": skill_pack or "all",
         "kw_found": found_kw, "kw_missing": missing_kw,
+        "kw_meta": kw_meta,
         "sections": sections, "words": words,
         "experience_check": exp_check,
         "education_check": edu_check,

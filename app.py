@@ -24,6 +24,7 @@ from flask import (
 )
 from werkzeug.utils import secure_filename
 
+from ats_core.ai_editor import AIEditorError, generate_auto_edit_plan, get_ai_status
 from ats_core.export import (
     add_skills_to_docx,
     add_skills_to_text,
@@ -150,6 +151,7 @@ def _selected_options(d: dict, form_or_data):
         raw_add = form_or_data.getlist("add")
         has_rewrite_controls = form_or_data.get("has_rewrite_controls") == "1"
         raw_rewrites = form_or_data.getlist("rewrite")
+        raw_ai_rewrites = form_or_data.getlist("ai_rewrite")
         raw_mode = form_or_data.get("skill_mode")
         raw_placements = {
             k[len("placement_"):]: v
@@ -160,6 +162,7 @@ def _selected_options(d: dict, form_or_data):
         raw_add = list(form_or_data.get("add") or [])
         has_rewrite_controls = "rewrite" in form_or_data
         raw_rewrites = [str(x) for x in (form_or_data.get("rewrite") or [])]
+        raw_ai_rewrites = [str(x) for x in (form_or_data.get("ai_rewrite") or [])]
         raw_mode = form_or_data.get("skill_mode")
         raw_placements = dict(form_or_data.get("placements") or {})
 
@@ -171,7 +174,21 @@ def _selected_options(d: dict, form_or_data):
         selected_indices = {int(i) for i in raw_rewrites if str(i).isdigit()}
         selected_rewrites = [pair for i, pair in enumerate(all_rewrites) if i in selected_indices]
     else:
-        selected_rewrites = all_rewrites
+        selected_rewrites = list(all_rewrites)
+
+    # Merge any checked AI Automatic-mode bullet rewrites (verified strictly against server-stored ai_plan).
+    ai_plan = d.get("ai_plan") or {}
+    ai_rewrites_all = ai_plan.get("bullet_rewrites") or []
+    if raw_ai_rewrites and ai_rewrites_all:
+        ai_indices = {int(i) for i in raw_ai_rewrites if str(i).isdigit()}
+        ai_pairs = [
+            [item["original"], item["replacement"]]
+            for i, item in enumerate(ai_rewrites_all)
+            if i in ai_indices and item.get("original") and item.get("replacement")
+        ]
+        ai_originals = {pair[0] for pair in ai_pairs}
+        selected_rewrites = [pair for pair in selected_rewrites if pair[0] not in ai_originals] + ai_pairs
+
     return chosen, selected_rewrites, skill_mode, (placements or None)
 
 
@@ -344,10 +361,14 @@ def results(token):
     job_text = d.get("job_text", "")
     jd_segments = highlight_jd(
         job_text,
-        r.get("hard_found", []) + r.get("soft_found", []),
-        r.get("hard_missing", []) + r.get("soft_missing", []),
+        r.get("hard_found", []),
+        r.get("hard_missing", []),
         r.get("kw_found", []),
         r.get("kw_missing", []),
+        found_soft=r.get("soft_found", []),
+        missing_soft=r.get("soft_missing", []),
+        skills_only=r.get("hard_skills_only", []),
+        kw_meta=r.get("kw_meta", {}),
     ) if job_text else []
     pack_label = dict(AVAILABLE_PACKS).get(d.get("skill_pack", "all"), "All skills")
     structure = d.get("structure")
@@ -387,9 +408,72 @@ def results(token):
         structure=structure,
         style_profile=d.get("style_profile"),
         placement_map=placement_map,
+        ai_status=get_ai_status(),
+        ai_plan=d.get("ai_plan"),
         previous_score=d.get("previous_score"),
         previous_token=d.get("previous_token"),
     )
+
+
+def _run_auto_edit_for_token(token: str, form_or_data) -> tuple[dict, int]:
+    d = _load(token)
+    r = d["result"]
+    allowed = set(r.get("hard_missing", [])) | set(r.get("custom_missing", []))
+    if hasattr(form_or_data, "getlist"):
+        raw_add = form_or_data.getlist("add")
+        clear_flag = form_or_data.get("clear") == "1"
+    else:
+        raw_add = list((form_or_data or {}).get("add") or [])
+        clear_flag = bool((form_or_data or {}).get("clear"))
+
+    json_path = RESULT_DIR / f"{token}.json"
+    if clear_flag:
+        d.pop("ai_plan", None)
+        json_path.write_text(json.dumps(d), encoding="utf-8")
+        return {"cleared": True}, 200
+
+    chosen = [x for x in raw_add if x in allowed]
+    structure = d.get("structure")
+    if not structure or "heading_label" not in structure:
+        ext = d.get("file_ext", "")
+        source_path = RESULT_DIR / f"{token}.source{ext}"
+        structure = parse_pdf_resume_structure(source_path.read_bytes()) if (ext == ".pdf" and source_path.exists()) else None
+        if not structure or not structure.get("has_skills_section"):
+            structure = parse_resume_structure(d.get("resume_text", ""))
+
+    plan = generate_auto_edit_plan(
+        resume_text=d.get("resume_text", ""),
+        job_text=d.get("job_text", ""),
+        structure=structure,
+        selected_skills=chosen,
+        missing_soft_skills=r.get("soft_missing", []),
+        missing_keywords=r.get("kw_missing", []),
+    )
+
+    # Annotate AI bullet rewrites with PDF editability pre-flight badges when source is a PDF.
+    if d.get("file_ext") == ".pdf" and plan.get("bullet_rewrites"):
+        src_path = RESULT_DIR / f"{token}.source.pdf"
+        if src_path.exists():
+            pairs = [(item["original"], item["replacement"]) for item in plan["bullet_rewrites"]]
+            pf = preflight_pdf(src_path.read_bytes(), rewrites=pairs)
+            for idx, item in enumerate(plan["bullet_rewrites"]):
+                if idx < len(pf.get("rewrite_status", [])):
+                    item["pdf_status"] = pf["rewrite_status"][idx]
+
+    d["ai_plan"] = plan
+    json_path.write_text(json.dumps(d), encoding="utf-8")
+    return plan, 200
+
+
+@app.post("/results/<token>/auto-edit")
+def auto_edit(token):
+    """Generate a reviewable AI edit plan (placements + bullet rewrites) for Automatic mode."""
+    _verify_csrf()
+    try:
+        payload, status = _run_auto_edit_for_token(token, request.form)
+        return jsonify(payload), status
+    except AIEditorError as exc:
+        return jsonify({"error": str(exc)}), exc.status_code
 
 
 @app.post("/results/<token>/preview")
@@ -567,6 +651,21 @@ def download_report(token):
 
 
 # --- JSON API (100% offline, stateless aside from 1-hour token cache) ---
+
+@app.get("/api/ai/status")
+def api_ai_status():
+    return jsonify(get_ai_status())
+
+
+@app.post("/api/auto-edit/<token>")
+def api_auto_edit(token):
+    body = request.get_json(silent=True) if request.is_json else request.form
+    try:
+        payload, status = _run_auto_edit_for_token(token, body or {})
+        return jsonify(payload), status
+    except AIEditorError as exc:
+        return jsonify({"error": str(exc)}), exc.status_code
+
 
 @app.get("/api/skills")
 def api_skills():

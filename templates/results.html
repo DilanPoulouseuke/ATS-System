@@ -112,6 +112,7 @@
       data-hard-weight="{{ hard_weight }}"
       data-hard-total="{{ hard_total }}"
       data-preview-url="{{ url_for('preview_score', token=token) }}"
+      data-auto-edit-url="{{ url_for('auto_edit', token=token) }}"
       data-filename="{{ filename }}"
       data-token="{{ token }}"
       data-pack="{{ pack_label }}"
@@ -171,6 +172,59 @@
         {% endif %}
       </div>
     {% endif %}
+
+    <div class="auto-ai-box" id="auto-ai-box">
+      <div class="auto-ai-head">
+        <div>
+          <p class="label" style="margin:0 0 3px;">Automatic mode (API)</p>
+          {% if ai_status and ai_status.available %}
+            <p class="muted small" style="margin:0;">
+              Connected: <strong>{{ ai_status.label }}</strong> &mdash; auto-picks Skills subheadings, rewrites weak bullets truthfully, and shows a diff to review before export.
+            </p>
+          {% else %}
+            <p class="muted small" style="margin:0;">
+              <strong>Offline mode active.</strong> To enable AI Automatic editing, set <code>GEMINI_API_KEY</code> (default) or <code>OPENAI_BASE_URL</code> / <code>OPENAI_API_KEY</code> in your local <code>.env</code> file (see <code>.env.example</code>) and restart.
+            </p>
+          {% endif %}
+        </div>
+        {% if ai_status and ai_status.available %}
+          <div class="auto-ai-actions">
+            <button type="button" class="btn ghost auto-ai-btn" id="auto-edit-btn">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              Run Automatic edit
+            </button>
+            <button type="button" class="link-btn {{ '' if ai_plan else 'hidden' }}" id="auto-edit-clear-btn">Clear AI edits</button>
+          </div>
+        {% endif %}
+      </div>
+      <p class="small hidden" id="auto-edit-status" role="status"></p>
+      <div class="ai-plan-panel {{ '' if ai_plan else 'hidden' }}" id="ai-plan-panel">
+        <p class="muted small" id="ai-summary-note" style="margin:8px 0 6px;">{{ ai_plan.summary_note if ai_plan else '' }}</p>
+        <div class="rewrite-list" id="ai-rewrites-list">
+          {% if ai_plan and ai_plan.bullet_rewrites %}
+            {% for item in ai_plan.bullet_rewrites %}
+              {% set apf = item.get('pdf_status') %}
+              <label class="rewrite-item {{ 'is-skipped' if (apf and not apf.editable) else '' }}">
+                <input type="checkbox" name="ai_rewrite" value="{{ loop.index0 }}" data-pdf-ok="{{ '1' if (not apf or apf.editable) else '0' }}" checked>
+                <div class="diff">
+                  <span class="badge info">AI Automatic</span>
+                  {% if apf %}
+                    {% if apf.editable %}
+                      <span class="badge ok">PDF ready</span>
+                    {% else %}
+                      <span class="badge warn">Applies in DOCX &middot; skipped in PDF: {{ apf.reason }}</span>
+                    {% endif %}
+                  {% endif %}
+                  {% if item.reason %}<span class="muted small" style="display:block;margin:3px 0 5px;">{{ item.reason }}</span>{% endif %}
+                  <p class="old">{{ item.original }}</p>
+                  <p class="new">{{ item.replacement }}</p>
+                </div>
+              </label>
+            {% endfor %}
+          {% endif %}
+        </div>
+      </div>
+    </div>
 
     {% if r.hard_missing %}
       <p class="label">1. Verified technical skills to add</p>
@@ -409,7 +463,9 @@
     <p>
       {% for s in r.hard_found %}
         {% set skills_only = s in r.get('hard_skills_only', []) %}
-        <span class="chip {{ 'warn' if skills_only else 'ok' }}" {% if skills_only %}title="Listed in Skills section only — consider showing it in an Experience bullet"{% endif %}>
+        <span class="chip {{ 'warn' if skills_only else 'ok' }} {{ 'js-jump-chip' if jd_segments else '' }}"
+              {% if jd_segments %}data-jump-term="{{ s }}" role="button" tabindex="0"{% endif %}
+              title="{{ 'Listed in Skills only — consider showing it in an Experience bullet. Click to locate in JD.' if skills_only else 'Click to locate in JD' }}">
           {{ s }}{% if skills_only %} *{% endif %}
         </span>
       {% else %}<span class="muted">none</span>{% endfor %}
@@ -418,33 +474,111 @@
       <p class="muted small">* Listed in Skills only — add an Experience or Project bullet showing use.</p>
     {% endif %}
     <p class="label bad">Missing</p>
-    <p>{% for s in r.hard_missing %}<span class="chip bad">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
+    <p>
+      {% for s in r.hard_missing %}
+        <span class="chip bad {{ 'js-jump-chip' if jd_segments else '' }}"
+              {% if jd_segments %}data-jump-term="{{ s }}" role="button" tabindex="0" title="Click to locate in JD"{% endif %}>{{ s }}</span>
+      {% else %}<span class="muted">none</span>{% endfor %}
+    </p>
   </div>
   <div class="card">
     <h3>Soft skills</h3>
-    <p class="label ok">In your resume</p><p>{% for s in r.soft_found %}<span class="chip ok">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
-    <p class="label bad">Missing</p><p>{% for s in r.soft_missing %}<span class="chip bad">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
+    <p class="label ok">In your resume</p>
+    <p>
+      {% for s in r.soft_found %}
+        {% set s_ev = (r.get('soft_evidence') or {}).get(s) %}
+        {% set s_only = s in r.get('soft_skills_only', []) %}
+        <span class="chip {{ 'warn' if s_only else 'ok' }} {{ 'js-jump-chip' if jd_segments else '' }}"
+              {% if jd_segments %}data-jump-term="{{ s }}" role="button" tabindex="0"{% endif %}
+              title="{{ ('Found: ' ~ s_ev) if s_ev else 'Click to locate in JD' }}">
+          {{ s }}{% if s_only %} *{% endif %}
+        </span>
+      {% else %}<span class="muted">none</span>{% endfor %}
+    </p>
+    {% if r.get('soft_skills_only') %}
+      <p class="muted small">* Mentioned in Skills only — back it up inside a bullet.</p>
+    {% endif %}
+    <p class="label bad">Missing</p>
+    <p>
+      {% for s in r.soft_missing %}
+        <span class="chip bad {{ 'js-jump-chip' if jd_segments else '' }}"
+              {% if jd_segments %}data-jump-term="{{ s }}" role="button" tabindex="0" title="Click to locate in JD"{% endif %}>{{ s }}</span>
+      {% else %}<span class="muted">none</span>{% endfor %}
+    </p>
+    {% if r.get('soft_tips') %}
+      <details class="soft-tips">
+        <summary>How to show missing soft skills truthfully</summary>
+        <ul>
+          {% for name, tip in r.soft_tips.items() %}
+            <li><strong>{{ name }}:</strong> {{ tip }}</li>
+          {% endfor %}
+        </ul>
+      </details>
+    {% endif %}
   </div>
 </section>
 
 <section class="card">
   <h3>Job-description keywords</h3>
-  <p class="label ok">Covered</p><p>{% for s in r.kw_found %}<span class="chip ok">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
-  <p class="label bad">Missing</p><p>{% for s in r.kw_missing %}<span class="chip bad">{{ s }}</span>{% else %}<span class="muted">none</span>{% endfor %}</p>
+  {% set kw_meta = r.get('kw_meta') or {} %}
+  <p class="label ok">Covered</p>
+  <p>
+    {% for s in r.kw_found %}
+      {% set km = kw_meta.get(s) or {} %}
+      <span class="chip ok {{ 'js-jump-chip' if jd_segments else '' }}"
+            {% if jd_segments %}data-jump-term="{{ s }}" role="button" tabindex="0"{% endif %}
+            title="{{ ('Required' if km.get('priority') == 'required' else ('Preferred' if km.get('priority') == 'preferred' else 'JD keyword')) ~ (' · ×' ~ km.get('count') if km.get('count', 0) > 1 else '') }}">
+        {{ s }}{% if km.get('count', 0) > 1 %}<small class="chip-meta">&times;{{ km.count }}</small>{% endif %}
+      </span>
+    {% else %}<span class="muted">none</span>{% endfor %}
+  </p>
+  <p class="label bad">Missing</p>
+  <p>
+    {% for s in r.kw_missing %}
+      {% set km = kw_meta.get(s) or {} %}
+      <span class="chip bad {{ 'js-jump-chip' if jd_segments else '' }}"
+            {% if jd_segments %}data-jump-term="{{ s }}" role="button" tabindex="0"{% endif %}
+            title="{{ ('Required' if km.get('priority') == 'required' else ('Preferred' if km.get('priority') == 'preferred' else 'JD keyword')) ~ (' · ×' ~ km.get('count') if km.get('count', 0) > 1 else '') }}">
+        {{ s }}{% if km.get('priority') == 'required' %}<small class="chip-meta">Req</small>{% endif %}{% if km.get('count', 0) > 1 %}<small class="chip-meta">&times;{{ km.count }}</small>{% endif %}
+      </span>
+    {% else %}<span class="muted">none</span>{% endfor %}
+  </p>
 </section>
 
 {% if jd_segments %}
+{% set hl_segs = jd_segments | selectattr('status') | list %}
+{% set hl_missing = hl_segs | selectattr('status', 'equalto', 'bad') | list | length %}
+{% set hl_hard = hl_segs | selectattr('kind', 'equalto', 'hard') | list | length %}
+{% set hl_soft = hl_segs | selectattr('kind', 'equalto', 'soft') | list | length %}
+{% set hl_kw = hl_segs | selectattr('kind', 'equalto', 'keyword') | list | length %}
 <section class="card" id="jd-highlighter">
   <div class="section-head">
-    <h3>
-      <span class="card-title-icon" aria-hidden="true">
-        <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
-      </span>
-      Job description highlighter
-    </h3>
-    <span class="small"><mark class="hl-ok">matched</mark> &nbsp; <mark class="hl-bad">missing</mark></span>
+    <div>
+      <h3>
+        <span class="card-title-icon" aria-hidden="true">
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+        </span>
+        Job description highlighter
+      </h3>
+      <p class="muted small sub-lead">Hover any highlight for details, or click a skill/keyword chip above to jump to it.</p>
+    </div>
+    <button type="button" class="link-btn" id="jd-expand-btn" aria-expanded="false">Expand full JD</button>
   </div>
-  <p class="jd-highlighted">{% for seg in jd_segments %}{% if seg.status == 'ok' %}<mark class="hl-ok">{{ seg.text }}</mark>{% elif seg.status == 'bad' %}<mark class="hl-bad">{{ seg.text }}</mark>{% else %}{{ seg.text }}{% endif %}{% endfor %}</p>
+  <div class="hl-toolbar">
+    <div class="hl-filters" role="group" aria-label="Filter highlights">
+      <button type="button" class="hl-filter active" data-hl-filter="all">All ({{ hl_segs | length }})</button>
+      <button type="button" class="hl-filter" data-hl-filter="bad">Missing ({{ hl_missing }})</button>
+      <button type="button" class="hl-filter" data-hl-filter="hard">Hard ({{ hl_hard }})</button>
+      <button type="button" class="hl-filter" data-hl-filter="soft">Soft ({{ hl_soft }})</button>
+      <button type="button" class="hl-filter" data-hl-filter="keyword">Keywords ({{ hl_kw }})</button>
+    </div>
+    <div class="hl-legend small">
+      <mark class="hl-ok hl-hard">matched</mark>
+      <mark class="hl-warn hl-hard">skills only</mark>
+      <mark class="hl-bad hl-hard">missing</mark>
+    </div>
+  </div>
+  <p class="jd-highlighted" id="jd-highlighted-box">{% for seg in jd_segments %}{% if seg.status %}<mark class="hl-{{ seg.status }} hl-{{ seg.kind or 'keyword' }}" data-hl-status="{{ seg.status }}" data-hl-kind="{{ seg.kind or 'keyword' }}" data-term="{{ seg.term or '' }}"{% if seg.tooltip %} title="{{ seg.tooltip }}"{% endif %}>{{ seg.text }}</mark>{% else %}{{ seg.text }}{% endif %}{% endfor %}</p>
 </section>
 {% endif %}
 
@@ -521,7 +655,7 @@
         form.querySelectorAll('input[name="add"]:checked'),
         function (el) { return el.value; }
       );
-      var checkedRewrites = form.querySelectorAll('input[name="rewrite"]:checked');
+      var checkedRewrites = form.querySelectorAll('input[name="rewrite"]:checked, input[name="ai_rewrite"]:checked');
       var pdfOkRewrites = 0;
       checkedRewrites.forEach(function (el) {
         if (el.getAttribute("data-pdf-ok") !== "0") pdfOkRewrites += 1;
@@ -646,7 +780,7 @@
 
     function fetchExactPreview() {
       var selectedSkills = form.querySelectorAll('input[name="add"]:checked').length;
-      var checkedRewrites = form.querySelectorAll('input[name="rewrite"]:checked').length;
+      var checkedRewrites = form.querySelectorAll('input[name="rewrite"]:checked, input[name="ai_rewrite"]:checked').length;
       if (!selectedSkills && checkedRewrites === 0) {
         setProjectedText("");
         return;
@@ -679,9 +813,166 @@
       timer = setTimeout(fetchExactPreview, 180);
     }
 
-    form.querySelectorAll('input[name="add"], input[name="rewrite"], input[name="skill_mode"], select.placement-select').forEach(function (el) {
+    form.querySelectorAll('input[name="add"], input[name="rewrite"], input[name="ai_rewrite"], input[name="skill_mode"], select.placement-select').forEach(function (el) {
       el.addEventListener("change", schedulePreview);
     });
+
+    // Automatic mode (AI API) — generates a reviewable diff before export.
+    var autoBtn = document.getElementById("auto-edit-btn");
+    var autoClearBtn = document.getElementById("auto-edit-clear-btn");
+    var autoStatus = document.getElementById("auto-edit-status");
+    var aiPanel = document.getElementById("ai-plan-panel");
+    var aiSummaryNote = document.getElementById("ai-summary-note");
+    var aiList = document.getElementById("ai-rewrites-list");
+    var autoEditUrl = form.dataset.autoEditUrl;
+
+    function setAutoStatus(msg, isError) {
+      if (!autoStatus) return;
+      if (!msg) {
+        autoStatus.textContent = "";
+        autoStatus.classList.add("hidden");
+        return;
+      }
+      autoStatus.textContent = msg;
+      autoStatus.classList.toggle("auto-status-err", !!isError);
+      autoStatus.classList.remove("hidden");
+    }
+
+    function renderAiPlan(plan) {
+      if (!aiPanel || !aiList) return;
+      // Apply recommended skill placements to dropdowns (user can still override).
+      var placements = plan.skill_placements || {};
+      var reasons = plan.placement_reasons || {};
+      Object.keys(placements).forEach(function (skill) {
+        var row = form.querySelector('.placement-row[data-skill="' + skill.replace(/"/g, '\\"') + '"]');
+        if (!row) return;
+        var sel = row.querySelector("select.placement-select");
+        if (sel) sel.value = placements[skill];
+        if (reasons[skill]) {
+          var sm = row.querySelector("small.muted");
+          if (sm) sm.textContent = "AI: " + reasons[skill];
+        }
+      });
+
+      if (aiSummaryNote) {
+        var msg = plan.summary_note || "";
+        if (plan.warnings && plan.warnings.length) {
+          msg += " (" + plan.warnings.join(" ") + ")";
+        }
+        aiSummaryNote.textContent = msg;
+      }
+      aiList.textContent = "";
+      (plan.bullet_rewrites || []).forEach(function (item, idx) {
+        var label = document.createElement("label");
+        var apf = item.pdf_status || null;
+        label.className = "rewrite-item" + (apf && !apf.editable ? " is-skipped" : "");
+
+        var cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.name = "ai_rewrite";
+        cb.value = String(idx);
+        cb.checked = true;
+        cb.setAttribute("data-pdf-ok", !apf || apf.editable ? "1" : "0");
+        cb.addEventListener("change", schedulePreview);
+
+        var diff = document.createElement("div");
+        diff.className = "diff";
+
+        var aiBadge = document.createElement("span");
+        aiBadge.className = "badge info";
+        aiBadge.textContent = "AI Automatic";
+        diff.appendChild(aiBadge);
+
+        if (apf) {
+          var pdfBadge = document.createElement("span");
+          pdfBadge.className = "badge " + (apf.editable ? "ok" : "warn");
+          pdfBadge.textContent = apf.editable
+            ? "PDF ready"
+            : "Applies in DOCX · skipped in PDF: " + (apf.reason || "layout constraint");
+          diff.appendChild(pdfBadge);
+        }
+
+        if (item.reason) {
+          var rSpan = document.createElement("span");
+          rSpan.className = "muted small";
+          rSpan.style.display = "block";
+          rSpan.style.margin = "3px 0 5px";
+          rSpan.textContent = item.reason;
+          diff.appendChild(rSpan);
+        }
+
+        var oldP = document.createElement("p");
+        oldP.className = "old";
+        oldP.textContent = item.original || "";
+        var newP = document.createElement("p");
+        newP.className = "new";
+        newP.textContent = item.replacement || "";
+        diff.appendChild(oldP);
+        diff.appendChild(newP);
+
+        label.appendChild(cb);
+        label.appendChild(diff);
+        aiList.appendChild(label);
+      });
+
+      aiPanel.classList.remove("hidden");
+      if (autoClearBtn) autoClearBtn.classList.remove("hidden");
+      schedulePreview();
+    }
+
+    if (autoBtn && autoEditUrl && window.fetch) {
+      autoBtn.addEventListener("click", function () {
+        setAutoStatus("Generating AI edit plan…", false);
+        autoBtn.disabled = true;
+        var fd = new FormData(form);
+        fetch(autoEditUrl, {
+          method: "POST",
+          body: fd,
+          headers: { "X-Requested-With": "fetch" }
+        })
+          .then(function (resp) {
+            return resp.json().catch(function () { return {}; }).then(function (data) {
+              if (!resp.ok) throw new Error(data.error || "Automatic AI edit failed.");
+              return data;
+            });
+          })
+          .then(function (plan) {
+            setAutoStatus(
+              "Review AI changes below (" +
+                Object.keys(plan.skill_placements || {}).length + " placement(s), " +
+                (plan.bullet_rewrites || []).length + " rewrite(s)).",
+              false
+            );
+            renderAiPlan(plan);
+          })
+          .catch(function (err) {
+            setAutoStatus(err.message || "Automatic AI edit failed.", true);
+          })
+          .finally(function () {
+            autoBtn.disabled = false;
+          });
+      });
+    }
+
+    if (autoClearBtn && autoEditUrl && window.fetch) {
+      autoClearBtn.addEventListener("click", function () {
+        var fd = new FormData();
+        var csrf = form.querySelector('input[name="csrf_token"]');
+        if (csrf) fd.append("csrf_token", csrf.value);
+        fd.append("clear", "1");
+        fetch(autoEditUrl, {
+          method: "POST",
+          body: fd,
+          headers: { "X-Requested-With": "fetch" }
+        }).finally(function () {
+          if (aiList) aiList.textContent = "";
+          if (aiPanel) aiPanel.classList.add("hidden");
+          autoClearBtn.classList.add("hidden");
+          setAutoStatus("", false);
+          schedulePreview();
+        });
+      });
+    }
 
     form.querySelectorAll("[data-toggle-group]").forEach(function (btn) {
       btn.addEventListener("click", function () {
@@ -743,6 +1034,68 @@
 
     updateSelectionUI();
     fetchExactPreview();
+
+    // Interactive JD highlighter: filter pills, expand toggle, and chip click-to-jump.
+    var hlBox = document.getElementById("jd-highlighted-box");
+    var expandBtn = document.getElementById("jd-expand-btn");
+    var filterBtns = document.querySelectorAll("[data-hl-filter]");
+
+    function applyHlFilter(filter) {
+      filterBtns.forEach(function (b) {
+        b.classList.toggle("active", b.getAttribute("data-hl-filter") === filter);
+      });
+      if (!hlBox) return;
+      hlBox.querySelectorAll("mark[data-hl-kind]").forEach(function (m) {
+        var st = m.getAttribute("data-hl-status");
+        var kd = m.getAttribute("data-hl-kind");
+        var muted = false;
+        if (filter === "bad") muted = st !== "bad";
+        else if (filter === "hard" || filter === "soft" || filter === "keyword") muted = kd !== filter;
+        m.classList.toggle("hl-muted", muted);
+      });
+    }
+
+    filterBtns.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        applyHlFilter(btn.getAttribute("data-hl-filter") || "all");
+      });
+    });
+
+    if (expandBtn && hlBox) {
+      expandBtn.addEventListener("click", function () {
+        var expanded = hlBox.classList.toggle("is-expanded");
+        expandBtn.textContent = expanded ? "Collapse JD" : "Expand full JD";
+        expandBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+      });
+    }
+
+    function jumpToTerm(term) {
+      if (!hlBox || !term) return;
+      applyHlFilter("all");
+      var target = null;
+      var low = term.toLowerCase();
+      hlBox.querySelectorAll("mark[data-term]").forEach(function (m) {
+        if (!target && (m.getAttribute("data-term") || "").toLowerCase() === low) {
+          target = m;
+        }
+      });
+      if (!target) return;
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      target.classList.remove("hl-pulse");
+      void target.offsetWidth;
+      target.classList.add("hl-pulse");
+      setTimeout(function () { target.classList.remove("hl-pulse"); }, 1400);
+    }
+
+    document.querySelectorAll(".js-jump-chip[data-jump-term]").forEach(function (chip) {
+      chip.addEventListener("click", function () { jumpToTerm(chip.getAttribute("data-jump-term")); });
+      chip.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          jumpToTerm(chip.getAttribute("data-jump-term"));
+        }
+      });
+    });
   })();
 </script>
 {% endblock %}
