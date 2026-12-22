@@ -265,7 +265,30 @@ def _gemini_model_candidates(primary: str) -> list[str]:
     return list(dict.fromkeys([primary, *extras]))
 
 
+def _is_connection_error(exc: Exception) -> bool:
+    msg = f"{type(exc).__name__} {exc}".lower()
+    return any(
+        tok in msg
+        for tok in (
+            "server disconnected",
+            "remoteprotocol",
+            "connection reset",
+            "connection closed",
+            "connection aborted",
+            "broken pipe",
+            "unexpected eof",
+            "readerror",
+            "connecterror",
+            "protocol error",
+            "timed out",
+            "timeout",
+        )
+    )
+
+
 def _is_transient_gemini_error(exc: Exception) -> bool:
+    if _is_connection_error(exc):
+        return True
     msg = str(exc).lower()
     return any(
         tok in msg
@@ -291,6 +314,17 @@ def _get_gemini_client(genai_mod, api_key: str):
         client = genai_mod.Client(api_key=api_key)
         _GEMINI_CLIENT_CACHE[cache_key] = client
     return client
+
+
+def _drop_gemini_client(genai_mod, api_key: str) -> None:
+    """Evict a stale cached client (e.g. after an idle keep-alive socket disconnect)."""
+    cache_key = (api_key, id(genai_mod.Client))
+    stale = _GEMINI_CLIENT_CACHE.pop(cache_key, None)
+    if stale is not None and hasattr(stale, "close"):
+        try:
+            stale.close()
+        except Exception:
+            pass
 
 
 def _call_gemini(cfg: dict, prompt: str) -> tuple[dict, str, list[str]]:
@@ -583,9 +617,10 @@ def _call_structured(cfg: dict, system_instruction: str, prompt: str, schema: di
         used_model = cfg["model"]
         raw_text = ""
         notes: list[str] = []
+        reset_done = False
         for idx, model_name in enumerate(candidates):
-            # Fail over immediately on 503/429 when another fallback model is available.
-            attempts = 1 if len(candidates) > 1 else 2
+            # Fail over immediately on 503/429; reconnect once if an idle keep-alive socket dropped.
+            attempts = 2 if (idx == 0 or len(candidates) == 1) else 1
             for attempt in range(attempts):
                 try:
                     interaction = client.interactions.create(
@@ -609,6 +644,17 @@ def _call_structured(cfg: dict, system_instruction: str, prompt: str, schema: di
                     last_exc = exc
                     if not _is_transient_gemini_error(exc):
                         raise AIEditorError(f"Gemini API request failed: {exc}", status_code=502) from exc
+                    if _is_connection_error(exc) and not reset_done and attempt + 1 < attempts:
+                        reset_done = True
+                        _drop_gemini_client(genai, cfg["api_key"])
+                        client = _get_gemini_client(genai, cfg["api_key"])
+                        continue
+                    if _is_connection_error(exc):
+                        _drop_gemini_client(genai, cfg["api_key"])
+                        client = _get_gemini_client(genai, cfg["api_key"])
+                    # Capacity 503/429 -> skip straight to the next fallback model.
+                    if len(candidates) > 1 and not _is_connection_error(exc):
+                        break
                     if attempt + 1 < attempts:
                         time.sleep(0.3)
             if last_exc is None:

@@ -1814,3 +1814,53 @@ def test_two_column_pdf_reflow_preserves_divider_and_other_column():
     # Right-column bullets MUST remain tightly spaced and untouched (~18pt apart, NOT torn apart!).
     assert "first" in right_y_positions and "second" in right_y_positions
     assert abs((right_y_positions["second"] - right_y_positions["first"]) - 18.0) < 3.0
+
+
+def test_ai_gemini_recovers_from_server_disconnect(client, monkeypatch):
+    import json
+    import sys
+    import types
+
+    monkeypatch.setenv("ATS_AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "disconnect-test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+    clients_created = []
+
+    class FakeInteractions:
+        def __init__(self, idx):
+            self.idx = idx
+
+        def create(self, **kwargs):
+            # First cached client hits an idle keep-alive disconnect; fresh client succeeds.
+            if self.idx == 1:
+                raise RuntimeError("Server disconnected without sending a response.")
+            payload = {
+                "skill_placements": [{"skill": "Kubernetes", "target_key": "group:0", "reason": "Core stack"}],
+                "bullet_rewrites": [],
+                "summary_note": "Recovered after reconnect.",
+            }
+            return types.SimpleNamespace(output_text=json.dumps(payload))
+
+    class FakeClient:
+        def __init__(self, api_key=None):
+            clients_created.append(api_key)
+            self.interactions = FakeInteractions(len(clients_created))
+
+    fake_google = types.ModuleType("google")
+    fake_genai = types.ModuleType("google.genai")
+    fake_genai.Client = FakeClient
+    fake_google.genai = fake_genai
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (make_docx(), "r.docx"), "job_description": JD},
+        content_type="multipart/form-data",
+    )
+    token = r.headers["Location"].rsplit("/", 1)[1]
+    resp = client.post(f"/results/{token}/auto-edit", data={"add": ["Kubernetes"]})
+    assert resp.status_code == 200
+    assert len(clients_created) == 2
+    assert resp.get_json()["summary_note"] == "Recovered after reconnect."
