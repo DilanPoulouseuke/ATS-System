@@ -336,14 +336,14 @@ def _find_system_font(source_name: str, is_bold: bool, is_italic: bool, sample_t
     for fstem, path, fb, fi in index:
         if not fstem:
             continue
+        # Strictly enforce weight & slant so regular text NEVER gets a bold font file!
+        if fb != is_bold or fi != is_italic:
+            continue
         exact_match = fstem == stem
         alias_match = any(fstem == k or fstem.startswith(k) for k in candidates_keys)
         if not (exact_match or alias_match):
             continue
-        # Score exact family + exact bold/italic match highest.
-        score = (10 if exact_match else 5)
-        score += 4 if (fb == is_bold) else 0
-        score += 4 if (fi == is_italic) else 0
+        score = 10 if exact_match else 5
         ranked.append((score, path))
     ranked.sort(key=lambda kv: -kv[0])
     for _, path in ranked[:6]:
@@ -976,7 +976,14 @@ def _locate_pdf_bullet_target(document, page, original: str, improved: str, dry_
             target_bounds = bounds
 
     # Fallback: match the changed prefix on line 1 (handles multi-span AND wrapped multi-line bullets).
-    if not style and norm_prefix:
+    # Only accept whole-word prefix diffs (never slice inside a word like 'Manag' -> 'Direct').
+    prefix_is_whole_word = (
+        len(orig_prefix) == len(original)
+        or not orig_prefix
+        or orig_prefix[-1].isspace()
+        or original[len(orig_prefix)].isspace()
+    )
+    if not style and norm_prefix and prefix_is_whole_word:
         orig_words = original.split()
         prefix_word_count = len(orig_prefix.strip().split())
         anchor_words = orig_words[:min(len(orig_words), max(prefix_word_count + 1, 2))]
@@ -1154,17 +1161,23 @@ def _locate_pdf_bullet_block(document, page, original: str, improved: str, desig
     bullet_prefix = bm.group(1) if bm else ""
 
     # Pick a regular (non-bold) content span across ALL lines of the bullet block,
-    # falling back to the resume-wide dominant body span from _analyze_pdf_design().
+    # preferring Line 1 so font/size/color match cleanly.
     all_block_spans = [sp for _, sps in block_lines for sp in sps]
-    non_bold_block = [sp for sp in all_block_spans if _span_has_text(sp) and not _span_is_bold(sp)]
+    first_line_non_bold = [sp for sp in first_spans if _span_has_text(sp) and not _span_is_bold(sp)]
+    non_bold_block = first_line_non_bold or [sp for sp in all_block_spans if _span_has_text(sp) and not _span_is_bold(sp)]
     if non_bold_block:
-        reg_span = non_bold_block[-1]
+        reg_span = non_bold_block[0]
     elif design and design.get("body_span"):
         reg_span = dict(design["body_span"])
-        if first_spans:
-            reg_span["origin"] = first_spans[0].get("origin", (first_box.x0, first_box.y1 - 2))
     else:
         reg_span = _pick_regular_span(all_block_spans)
+
+    # CRITICAL: always take first_baseline from LINE 1 (first_spans), never from a continuation line!
+    first_alnum = next((sp for sp in first_spans if _span_has_text(sp)), None) or (first_spans[0] if first_spans else None)
+    if first_alnum and first_alnum.get("origin"):
+        first_baseline = float(first_alnum["origin"][1])
+    else:
+        first_baseline = float(first_box.y1 - 2.0)
 
     fontsize = float(reg_span.get("size", 9.5))
     line_height = max(fontsize * 1.22, first_box.height)
@@ -1182,7 +1195,7 @@ def _locate_pdf_bullet_block(document, page, original: str, improved: str, desig
         union_rect.x0 = max(union_rect.x0, col_x0 + 0.5)
         union_rect.x1 = min(union_rect.x1, col_x1 - 0.5)
 
-    right_limit = _column_right_limit(page, union_rect, reg_span.get("origin", (0, first_box.y1 - 2))[1])
+    right_limit = _column_right_limit(page, union_rect, first_baseline)
     if is_two_col:
         right_limit = min(right_limit, col_x1 - 7.0)
     elif right_limit < first_box.x0 + 180 and _page_is_single_column_below(page, union_rect.y1):
@@ -1191,7 +1204,6 @@ def _locate_pdf_bullet_block(document, page, original: str, improved: str, desig
     new_text = (bullet_prefix + improved.strip()) if bullet_prefix else improved.strip()
     fontname, used_fallback, font_obj, font_source = _pdf_font_info(document, page, reg_span, sample_text=new_text)
     bg_color = _sample_background_color(page, union_rect)
-    first_baseline = float(reg_span.get("origin", (first_box.x0, first_box.y1 - 2))[1])
     return {
         "mode": "block_reflow",
         "block_rect": union_rect,
@@ -1349,9 +1361,9 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
     chosen_size = fontsize
     chosen_lh = line_height
     chosen_lines = lines
-    for scale in (0.94, 0.88, 0.84, 0.80):
-        cand_size = max(round(fontsize * scale, 2), 7.8)
-        cand_lh = max(cand_size * 1.12, cand_size + 1.0)
+    for scale in (0.94, 0.88, 0.84, 0.80, 0.76):
+        cand_size = max(round(fontsize * scale, 2), 7.5)
+        cand_lh = max(cand_size * 1.12, cand_size + 0.8)
         cand_lines = _wrap_words_to_lines(new_text, first_max, cont_max, fontname, cand_size, font_obj=font_obj)
         chosen_size, chosen_lh, chosen_lines = cand_size, cand_lh, cand_lines
         if len(cand_lines) * cand_lh <= old_height + 2.5:
@@ -1360,7 +1372,7 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
     page.add_redact_annot(pad_rect, fill=bg_color, cross_out=False)
     page.apply_redactions(images=0, graphics=0)
     _ensure_page_font(page, fontname, font_source)
-    y = pad_rect.y0 + chosen_size * 0.92
+    y = first_baseline
     for idx, tline in enumerate(chosen_lines):
         lx = first_x0 if idx == 0 else cont_x0
         page.insert_text((lx, y), tline, fontname=fontname, fontsize=chosen_size, color=color)
@@ -1427,6 +1439,8 @@ def _apply_pdf_summary_override(document, summary_override: str, design: dict | 
         bg = _sample_background_color(page, union)
         col_x0, col_x1, is_two_col = _column_band_for_rect(page, union)
         right_lim = (col_x1 - 7.0) if is_two_col else (page.rect.width - max(36.0, first_box.x0))
+        first_sum_alnum = next((sp for sp in body_lines[0][2] if _span_has_text(sp)), None) or body_lines[0][2][0]
+        sum_baseline = float(first_sum_alnum.get("origin", (first_box.x0, first_box.y1 - 2))[1])
         plan = {
             "block_rect": union,
             "col_x0": col_x0,
@@ -1435,7 +1449,7 @@ def _apply_pdf_summary_override(document, summary_override: str, design: dict | 
             "first_x0": first_box.x0,
             "cont_x0": first_box.x0,
             "right_limit": right_lim,
-            "first_baseline": float(reg_span.get("origin", (first_box.x0, first_box.y1 - 2))[1]),
+            "first_baseline": sum_baseline,
             "new_text": text,
             "fontname": fontname,
             "font_obj": fobj,
