@@ -346,6 +346,11 @@ def _build_tailored_bytes(
     return tailored, skipped_bullets
 
 
+@app.get("/healthz")
+def healthz():
+    return ("ok", 200, {"Content-Type": "text/plain; charset=utf-8"})
+
+
 @app.route("/")
 def index():
     return render_template("index.html")
