@@ -113,6 +113,8 @@
       data-hard-total="{{ hard_total }}"
       data-preview-url="{{ url_for('preview_score', token=token) }}"
       data-auto-edit-url="{{ url_for('auto_edit', token=token) }}"
+      data-ai-summary-url="{{ url_for('ai_summary_route', token=token) }}"
+      data-ai-gap-url="{{ url_for('ai_gap_coach_route', token=token) }}"
       data-filename="{{ filename }}"
       data-token="{{ token }}"
       data-pack="{{ pack_label }}"
@@ -189,10 +191,12 @@
         </div>
         {% if ai_status and ai_status.available %}
           <div class="auto-ai-actions">
-            <button type="button" class="btn ghost auto-ai-btn" id="auto-edit-btn">
+            <button type="button" class="btn btn-ai auto-ai-btn" id="auto-edit-btn">
               <svg class="icon icon-sm" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
               Run Automatic edit
             </button>
+            <button type="button" class="btn btn-teal auto-ai-btn" id="ai-summary-btn">Tailor summary</button>
+            <button type="button" class="btn btn-amber auto-ai-btn" id="ai-gap-btn">Coach gaps</button>
             <button type="button" class="link-btn {{ '' if ai_plan else 'hidden' }}" id="auto-edit-clear-btn">Clear AI edits</button>
           </div>
         {% endif %}
@@ -220,6 +224,52 @@
                   <p class="new">{{ item.replacement }}</p>
                 </div>
               </label>
+            {% endfor %}
+          {% endif %}
+        </div>
+      </div>
+
+      <div class="ai-plan-panel {{ '' if ai_summary else 'hidden' }}" id="ai-summary-panel">
+        <div class="ai-subhead">
+          <p class="label" style="margin:0;">AI Summary Tailoring</p>
+          <button type="button" class="link-btn" id="ai-summary-clear-btn">Clear</button>
+        </div>
+        <label class="rewrite-item" style="margin-top:8px;">
+          <input type="checkbox" name="apply_ai_summary" value="1" id="apply-ai-summary-cb" data-pdf-ok="1" {% if ai_summary %}checked{% endif %}>
+          <div class="diff">
+            <span class="badge info" id="ai-summary-badge">{{ 'AI Rewrite' if (ai_summary and ai_summary.has_original) else 'AI Draft Summary' }}</span>
+            <span class="badge ok">{{ 'PDF ready' if file_ext == '.pdf' else 'Ready to apply on export' }}</span>
+            <span class="muted small" id="ai-summary-reason" style="display:block;margin:3px 0 5px;">{{ ai_summary.reason if ai_summary else '' }}</span>
+            <p class="old {{ '' if (ai_summary and ai_summary.original_summary) else 'hidden' }}" id="ai-summary-old">{{ ai_summary.original_summary if ai_summary else '' }}</p>
+            <p class="new" id="ai-summary-new">{{ ai_summary.suggested_summary if ai_summary else '' }}</p>
+            <div class="ai-woven-chips" id="ai-summary-woven">
+              {% if ai_summary and ai_summary.keywords_woven %}
+                {% for kw in ai_summary.keywords_woven %}<span class="chip ok">{{ kw }}</span>{% endfor %}
+              {% endif %}
+            </div>
+          </div>
+        </label>
+      </div>
+
+      <div class="ai-plan-panel {{ '' if ai_gap_coach else 'hidden' }}" id="ai-gap-panel">
+        <div class="ai-subhead">
+          <p class="label" style="margin:0;">AI Gap Coaching</p>
+          <button type="button" class="link-btn" id="ai-gap-clear-btn">Clear</button>
+        </div>
+        <p class="muted small" id="ai-gap-overview" style="margin:6px 0 8px;">{{ ai_gap_coach.overview if ai_gap_coach else '' }}</p>
+        <div class="gap-coach-list" id="ai-gap-list">
+          {% if ai_gap_coach and ai_gap_coach.get('items') %}
+            {% for item in ai_gap_coach['items'] %}
+              <div class="gap-coach-item">
+                <div class="gap-coach-top">
+                  <strong>{{ item.term }}</strong>
+                  <span class="badge {{ 'ok' if item.status == 'phrased_differently' else ('bad' if item.status == 'truly_missing' else 'warn') }}">
+                    {{ 'Phrased differently' if item.status == 'phrased_differently' else ('Truly missing' if item.status == 'truly_missing' else 'Nice to have') }}
+                  </span>
+                </div>
+                <p class="muted small" style="margin:4px 0;">{{ item.explanation }}</p>
+                {% if item.bullet_idea %}<p class="gap-idea small">{{ item.bullet_idea }}</p>{% endif %}
+              </div>
             {% endfor %}
           {% endif %}
         </div>
@@ -370,15 +420,15 @@
       <div class="score-pill hidden" id="bar-score-pill"></div>
     </div>
     <div class="export-actions">
-      <button type="submit" form="tailor-form" class="btn export-primary" id="download-primary-btn">
+      <button type="submit" form="tailor-form" class="btn export-primary btn-download" id="download-primary-btn">
         <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         Download tailored {{ file_ext[1:]|upper }}
       </button>
-      <button type="submit" form="tailor-form" formaction="{{ url_for('reanalyze_tailored', token=token) }}" class="btn ghost js-bypass-fetch">
+      <button type="submit" form="tailor-form" formaction="{{ url_for('reanalyze_tailored', token=token) }}" class="btn btn-reanalyze js-bypass-fetch">
         <svg class="icon icon-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
         Re-analyze edits
       </button>
-      <button type="submit" form="tailor-form" formaction="{{ url_for('download_ats_docx', token=token) }}" class="btn {{ 'ghost accent-outline' if pdf_has_issues else 'ghost subtle' }} js-bypass-fetch">
+      <button type="submit" form="tailor-form" formaction="{{ url_for('download_ats_docx', token=token) }}" class="btn btn-amber js-bypass-fetch">
         <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
         ATS-safe DOCX
       </button>
@@ -971,6 +1021,156 @@
           setAutoStatus("", false);
           schedulePreview();
         });
+      });
+    }
+
+    // AI Summary Tailoring
+    var aiSumBtn = document.getElementById("ai-summary-btn");
+    var aiSumClearBtn = document.getElementById("ai-summary-clear-btn");
+    var aiSumPanel = document.getElementById("ai-summary-panel");
+    var aiSumCb = document.getElementById("apply-ai-summary-cb");
+    var aiSumBadge = document.getElementById("ai-summary-badge");
+    var aiSumReason = document.getElementById("ai-summary-reason");
+    var aiSumOld = document.getElementById("ai-summary-old");
+    var aiSumNew = document.getElementById("ai-summary-new");
+    var aiSumWoven = document.getElementById("ai-summary-woven");
+    var aiSumUrl = form.dataset.aiSummaryUrl;
+
+    if (aiSumCb) aiSumCb.addEventListener("change", schedulePreview);
+
+    if (aiSumBtn && aiSumUrl && window.fetch) {
+      aiSumBtn.addEventListener("click", function () {
+        setAutoStatus("Tailoring professional summary…", false);
+        aiSumBtn.disabled = true;
+        var fd = new FormData();
+        var csrf = form.querySelector('input[name="csrf_token"]');
+        if (csrf) fd.append("csrf_token", csrf.value);
+        fetch(aiSumUrl, { method: "POST", body: fd, headers: { "X-Requested-With": "fetch" } })
+          .then(function (resp) {
+            return resp.json().catch(function () { return {}; }).then(function (data) {
+              if (!resp.ok) throw new Error(data.error || "Summary tailoring failed.");
+              return data;
+            });
+          })
+          .then(function (data) {
+            if (aiSumBadge) aiSumBadge.textContent = data.has_original ? "AI Rewrite" : "AI Draft Summary";
+            if (aiSumReason) aiSumReason.textContent = data.reason || "";
+            if (aiSumOld) {
+              aiSumOld.textContent = data.original_summary || "";
+              aiSumOld.classList.toggle("hidden", !data.original_summary);
+            }
+            if (aiSumNew) aiSumNew.textContent = data.suggested_summary || "";
+            if (aiSumWoven) {
+              aiSumWoven.textContent = "";
+              (data.keywords_woven || []).forEach(function (kw) {
+                var c = document.createElement("span");
+                c.className = "chip ok";
+                c.textContent = kw;
+                aiSumWoven.appendChild(c);
+              });
+            }
+            if (aiSumCb) aiSumCb.checked = true;
+            if (aiSumPanel) aiSumPanel.classList.remove("hidden");
+            setAutoStatus("Summary draft ready — review below before exporting.", false);
+            schedulePreview();
+          })
+          .catch(function (err) { setAutoStatus(err.message || "Summary tailoring failed.", true); })
+          .finally(function () { aiSumBtn.disabled = false; });
+      });
+    }
+
+    if (aiSumClearBtn && aiSumUrl && window.fetch) {
+      aiSumClearBtn.addEventListener("click", function () {
+        var fd = new FormData();
+        var csrf = form.querySelector('input[name="csrf_token"]');
+        if (csrf) fd.append("csrf_token", csrf.value);
+        fd.append("clear", "1");
+        fetch(aiSumUrl, { method: "POST", body: fd, headers: { "X-Requested-With": "fetch" } })
+          .finally(function () {
+            if (aiSumCb) aiSumCb.checked = false;
+            if (aiSumPanel) aiSumPanel.classList.add("hidden");
+            setAutoStatus("", false);
+            schedulePreview();
+          });
+      });
+    }
+
+    // AI Gap Coaching
+    var aiGapBtn = document.getElementById("ai-gap-btn");
+    var aiGapClearBtn = document.getElementById("ai-gap-clear-btn");
+    var aiGapPanel = document.getElementById("ai-gap-panel");
+    var aiGapOverview = document.getElementById("ai-gap-overview");
+    var aiGapList = document.getElementById("ai-gap-list");
+    var aiGapUrl = form.dataset.aiGapUrl;
+
+    if (aiGapBtn && aiGapUrl && window.fetch) {
+      aiGapBtn.addEventListener("click", function () {
+        setAutoStatus("Coaching missing skills and keywords…", false);
+        aiGapBtn.disabled = true;
+        var fd = new FormData();
+        var csrf = form.querySelector('input[name="csrf_token"]');
+        if (csrf) fd.append("csrf_token", csrf.value);
+        fetch(aiGapUrl, { method: "POST", body: fd, headers: { "X-Requested-With": "fetch" } })
+          .then(function (resp) {
+            return resp.json().catch(function () { return {}; }).then(function (data) {
+              if (!resp.ok) throw new Error(data.error || "Gap coaching failed.");
+              return data;
+            });
+          })
+          .then(function (data) {
+            if (aiGapOverview) aiGapOverview.textContent = data.overview || "";
+            if (aiGapList) {
+              aiGapList.textContent = "";
+              (data.items || []).forEach(function (item) {
+                var card = document.createElement("div");
+                card.className = "gap-coach-item";
+                var top = document.createElement("div");
+                top.className = "gap-coach-top";
+                var title = document.createElement("strong");
+                title.textContent = item.term || "";
+                var badge = document.createElement("span");
+                var st = item.status || "truly_missing";
+                badge.className = "badge " + (st === "phrased_differently" ? "ok" : (st === "truly_missing" ? "bad" : "warn"));
+                badge.textContent = st === "phrased_differently" ? "Phrased differently" : (st === "truly_missing" ? "Truly missing" : "Nice to have");
+                top.appendChild(title);
+                top.appendChild(badge);
+                card.appendChild(top);
+                if (item.explanation) {
+                  var ex = document.createElement("p");
+                  ex.className = "muted small";
+                  ex.style.margin = "4px 0";
+                  ex.textContent = item.explanation;
+                  card.appendChild(ex);
+                }
+                if (item.bullet_idea) {
+                  var bi = document.createElement("p");
+                  bi.className = "gap-idea small";
+                  bi.textContent = item.bullet_idea;
+                  card.appendChild(bi);
+                }
+                aiGapList.appendChild(card);
+              });
+            }
+            if (aiGapPanel) aiGapPanel.classList.remove("hidden");
+            setAutoStatus("Gap coaching ready (" + (data.items || []).length + " item(s)).", false);
+          })
+          .catch(function (err) { setAutoStatus(err.message || "Gap coaching failed.", true); })
+          .finally(function () { aiGapBtn.disabled = false; });
+      });
+    }
+
+    if (aiGapClearBtn && aiGapUrl && window.fetch) {
+      aiGapClearBtn.addEventListener("click", function () {
+        var fd = new FormData();
+        var csrf = form.querySelector('input[name="csrf_token"]');
+        if (csrf) fd.append("csrf_token", csrf.value);
+        fd.append("clear", "1");
+        fetch(aiGapUrl, { method: "POST", body: fd, headers: { "X-Requested-With": "fetch" } })
+          .finally(function () {
+            if (aiGapList) aiGapList.textContent = "";
+            if (aiGapPanel) aiGapPanel.classList.add("hidden");
+            setAutoStatus("", false);
+          });
       });
     }
 

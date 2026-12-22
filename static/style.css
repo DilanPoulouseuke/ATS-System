@@ -462,7 +462,22 @@ button:disabled { opacity: .65; cursor: wait; }
   border-top: 1px solid var(--line);
   flex-wrap: wrap;
 }
-.submit-bar .btn { width: auto; min-width: 210px; margin-top: 0; padding: 11px 20px; }
+.submit-bar .btn {
+  width: auto;
+  min-width: 210px;
+  margin-top: 0;
+  padding: 11px 20px;
+  background: #16a34a;
+  border-color: #16a34a;
+  color: #ffffff;
+}
+.submit-bar .btn:hover { background: #15803d; border-color: #15803d; }
+[data-theme="dark"] .submit-bar .btn {
+  background: #22c55e;
+  border-color: #22c55e;
+  color: #052e16;
+}
+[data-theme="dark"] .submit-bar .btn:hover { background: #4ade80; border-color: #4ade80; }
 .submit-hint { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: .82rem; }
 @media (max-width: 640px) {
   .submit-bar .btn { width: 100%; }
@@ -978,6 +993,66 @@ button:disabled { opacity: .65; cursor: wait; }
 }
 .auto-ai-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .auto-ai-btn { width: auto; margin-top: 0; padding: 8px 14px; font-size: .84rem; }
+.btn-ai {
+  background: #4f46e5 !important;
+  border-color: #4f46e5 !important;
+  color: #ffffff !important;
+}
+.btn-ai:hover { background: #4338ca !important; border-color: #4338ca !important; }
+[data-theme="dark"] .btn-ai {
+  background: #6366f1 !important;
+  border-color: #6366f1 !important;
+  color: #ffffff !important;
+}
+[data-theme="dark"] .btn-ai:hover { background: #818cf8 !important; border-color: #818cf8 !important; }
+
+.btn-teal {
+  background: rgba(13, 148, 136, 0.1) !important;
+  border-color: rgba(13, 148, 136, 0.38) !important;
+  color: #0f766e !important;
+}
+.btn-teal:hover { background: rgba(13, 148, 136, 0.18) !important; border-color: #0d9488 !important; }
+[data-theme="dark"] .btn-teal {
+  background: rgba(45, 212, 191, 0.12) !important;
+  border-color: rgba(45, 212, 191, 0.35) !important;
+  color: #2dd4bf !important;
+}
+[data-theme="dark"] .btn-teal:hover { background: rgba(45, 212, 191, 0.22) !important; border-color: #2dd4bf !important; }
+
+.btn-amber {
+  background: var(--warnbg) !important;
+  border-color: var(--warnline) !important;
+  color: var(--warn) !important;
+}
+.btn-amber:hover { border-color: var(--warn-bar) !important; filter: brightness(1.06); }
+
+.btn-download {
+  background: #16a34a !important;
+  border-color: #16a34a !important;
+  color: #ffffff !important;
+}
+.btn-download:hover { background: #15803d !important; border-color: #15803d !important; }
+[data-theme="dark"] .btn-download {
+  background: #22c55e !important;
+  border-color: #22c55e !important;
+  color: #052e16 !important;
+}
+[data-theme="dark"] .btn-download:hover { background: #4ade80 !important; border-color: #4ade80 !important; }
+
+.btn-reanalyze {
+  background: rgba(37, 99, 235, 0.08) !important;
+  border-color: rgba(37, 99, 235, 0.35) !important;
+  color: #1d4ed8 !important;
+}
+.btn-reanalyze:hover { background: rgba(37, 99, 235, 0.16) !important; border-color: #2563eb !important; }
+[data-theme="dark"] .btn-reanalyze {
+  background: rgba(96, 165, 250, 0.12) !important;
+  border-color: rgba(96, 165, 250, 0.34) !important;
+  color: #60a5fa !important;
+}
+[data-theme="dark"] .btn-reanalyze:hover { background: rgba(96, 165, 250, 0.22) !important; border-color: #60a5fa !important; }
+
+#auto-edit-clear-btn:hover, #ai-summary-clear-btn:hover, #ai-gap-clear-btn:hover { color: var(--bad); }
 .auto-status-err { color: var(--bad) !important; font-weight: 600; }
 .auto-ai-box code {
   font-family: var(--mono);
@@ -991,6 +1066,35 @@ button:disabled { opacity: .65; cursor: wait; }
   margin-top: 10px;
   padding-top: 10px;
   border-top: 1px solid var(--line);
+}
+.ai-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ai-woven-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.gap-coach-list { display: flex; flex-direction: column; gap: 8px; }
+.gap-coach-item {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+}
+.gap-coach-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.gap-idea {
+  margin: 5px 0 0;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--surface);
+  border-left: 2px solid var(--line-strong);
+  color: var(--ink-soft);
 }
 
 /* ---- Soft-skill tips, chip metadata & Interactive JD Highlighter ---- */

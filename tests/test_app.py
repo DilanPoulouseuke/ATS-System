@@ -1569,3 +1569,188 @@ def test_ai_auto_edit_openai_compatible_mock(client, monkeypatch):
     plan = api_resp.get_json()
     assert plan["skill_placements"]["Kubernetes"] == "group:0"
     assert plan["bullet_rewrites"][0]["replacement"] == "Automated Docker deployments to AWS"
+
+
+def test_ai_gemini_falls_back_on_503(client, monkeypatch):
+    import json
+    import sys
+    import types
+    import ats_core.ai_editor as ai_mod
+
+    monkeypatch.setenv("ATS_AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setenv("GEMINI_FALLBACK_MODELS", "gemini-3.5-flash-lite")
+    monkeypatch.setattr(ai_mod.time, "sleep", lambda _s: None)
+
+    tried = []
+
+    class FakeInteractions:
+        def create(self, **kwargs):
+            tried.append(kwargs["model"])
+            if kwargs["model"] == "gemini-4-hydrogen":
+                raise RuntimeError("Error code: 503 - {'error': {'code': 'service_unavailable', 'message': 'high demand'}}")
+            payload = {
+                "skill_placements": [{"skill": "Kubernetes", "target_key": "group:0", "reason": "Core stack"}],
+                "bullet_rewrites": [],
+                "summary_note": "Placed Kubernetes using fallback model.",
+            }
+            return types.SimpleNamespace(output_text=json.dumps(payload))
+
+    class FakeClient:
+        def __init__(self, api_key=None):
+            self.interactions = FakeInteractions()
+
+    fake_google = types.ModuleType("google")
+    fake_genai = types.ModuleType("google.genai")
+    fake_genai.Client = FakeClient
+    fake_google.genai = fake_genai
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (make_docx(), "r.docx"), "job_description": JD},
+        content_type="multipart/form-data",
+    )
+    token = r.headers["Location"].rsplit("/", 1)[1]
+    resp = client.post(f"/results/{token}/auto-edit", data={"add": ["Kubernetes"]})
+    assert resp.status_code == 200
+    plan = resp.get_json()
+    assert tried == ["gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+    assert plan["model"] == "gemini-3.5-flash-lite"
+    assert any("fallback model gemini-3.5-flash-lite" in w for w in plan["warnings"])
+
+
+def test_ai_summary_tailoring_and_gap_coaching_flow(client, monkeypatch):
+    import json
+    import sys
+    import types
+
+    monkeypatch.setenv("ATS_AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-4-hydrogen")
+
+    class FakeInteractions:
+        def create(self, **kwargs):
+            txt = kwargs["input"]
+            if "professional summary" in txt.lower():
+                payload = {
+                    "suggested_summary": "Backend engineer experienced in Python, Flask REST APIs, and AWS Docker deployments.",
+                    "reason": "Highlighted target backend stack using verified resume facts.",
+                    "keywords_woven": ["Python", "Flask", "AWS", "Docker"],
+                }
+            else:
+                payload = {
+                    "overview": "Classified key gaps strictly against your resume.",
+                    "items": [
+                        {
+                            "term": "Kubernetes",
+                            "status": "truly_missing",
+                            "explanation": "Container orchestration is not shown on the resume.",
+                            "bullet_idea": "Add a project bullet only if you have deployed services on Kubernetes.",
+                        },
+                        {
+                            "term": "InventedSkillNotMissing",
+                            "status": "truly_missing",
+                            "explanation": "Should be filtered out by validator.",
+                            "bullet_idea": "",
+                        },
+                    ],
+                }
+            return types.SimpleNamespace(output_text=json.dumps(payload))
+
+    class FakeClient:
+        def __init__(self, api_key=None):
+            self.interactions = FakeInteractions()
+
+    fake_google = types.ModuleType("google")
+    fake_genai = types.ModuleType("google.genai")
+    fake_genai.Client = FakeClient
+    fake_google.genai = fake_genai
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (make_docx(), "r.docx"), "job_description": JD},
+        content_type="multipart/form-data",
+    )
+    token = r.headers["Location"].rsplit("/", 1)[1]
+
+    # Summary tailoring + applying on DOCX export.
+    sum_resp = client.post(f"/results/{token}/ai-summary")
+    assert sum_resp.status_code == 200
+    sdata = sum_resp.get_json()
+    assert sdata["has_original"] is True
+    assert "AWS Docker" in sdata["suggested_summary"]
+
+    dl = client.post(f"/download/{token}/resume", data={"apply_ai_summary": "1"})
+    assert dl.status_code == 200
+    out_doc = docx.Document(io.BytesIO(dl.data))
+    out_text = "\n".join(p.text for p in out_doc.paragraphs)
+    assert "Backend engineer experienced in Python, Flask REST APIs, and AWS Docker deployments." in out_text
+    assert "Backend engineer who ships reliable services." not in out_text
+
+    # Gap coaching validates terms strictly against real missing items.
+    gap_resp = client.post(f"/results/{token}/ai-gap-coach")
+    assert gap_resp.status_code == 200
+    gdata = gap_resp.get_json()
+    terms = [i["term"] for i in gdata["items"]]
+    assert "Kubernetes" in terms
+    assert "InventedSkillNotMissing" not in terms
+
+    # Verify results page displays the new AI buttons and persisted panels.
+    html = client.get(r.headers["Location"]).get_data(as_text=True)
+    assert 'id="ai-summary-btn"' in html
+    assert 'id="ai-gap-btn"' in html
+    assert "AI Summary Tailoring" in html
+    assert "AI Gap Coaching" in html
+
+
+def test_pdf_applies_longer_bullet_rewrite_and_summary_override():
+    import pdfplumber
+    from ats_core.export import preflight_pdf, tailor_pdf
+
+    pdf = pymupdf.open()
+    pg = pdf.new_page(width=595, height=842)
+    pg.insert_text((40, 60), "Alex Rivera", fontsize=14, fontname="tibo")
+    pg.insert_text((40, 76), "alex@example.com | +1 415-555-0199", fontsize=10, fontname="tiro")
+    pg.insert_text((40, 100), "Summary", fontsize=11, fontname="tibo")
+    pg.insert_text((40, 116), "Backend engineer who builds services.", fontsize=10, fontname="tiro")
+    pg.insert_text((40, 140), "Experience", fontsize=11, fontname="tibo")
+    pg.insert_text((40, 156), "- Helped team with testing", fontsize=10, fontname="tiro")
+    pg.insert_text((40, 174), "- Maintained APIs serving 1M daily users", fontsize=10, fontname="tiro")
+    pg.insert_text((40, 198), "Skills", fontsize=11, fontname="tibo")
+    pg.insert_text((40, 214), "Python, Flask, Docker.", fontsize=10, fontname="tiro")
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    long_rewrite = (
+        "Automated unit and integration testing across core Flask REST APIs, "
+        "improving release confidence and reducing production regressions across distributed teams."
+    )
+    new_summary = (
+        "Backend Engineer experienced in Python, Flask REST APIs, and Docker deployments, "
+        "focused on reliable high-volume services and automated testing."
+    )
+
+    pf = preflight_pdf(pdf_bytes, rewrites=[("Helped team with testing", long_rewrite)], sample_skills=["Kubernetes"])
+    assert pf["rewrite_status"][0]["editable"] is True
+
+    out_pdf, skipped = tailor_pdf(
+        pdf_bytes,
+        ["Kubernetes"],
+        rewrites=[("Helped team with testing", long_rewrite)],
+        skill_mode="append",
+        summary_override=new_summary,
+    )
+    assert skipped == []
+    with pdfplumber.open(io.BytesIO(out_pdf)) as check_pdf:
+        text = check_pdf.pages[0].extract_text()
+    assert "Backend engineer who builds services." not in text
+    assert "Backend Engineer experienced in Python" in text
+    assert "Helped team with testing" not in text
+    assert "Automated unit and integration testing" in text
+    assert "Maintained APIs serving 1M daily users" in text
+    assert "Docker, Kubernetes." in text

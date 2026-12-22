@@ -24,7 +24,13 @@ from flask import (
 )
 from werkzeug.utils import secure_filename
 
-from ats_core.ai_editor import AIEditorError, generate_auto_edit_plan, get_ai_status
+from ats_core.ai_editor import (
+    AIEditorError,
+    generate_auto_edit_plan,
+    generate_gap_coaching,
+    generate_summary_rewrite,
+    get_ai_status,
+)
 from ats_core.export import (
     add_skills_to_docx,
     add_skills_to_text,
@@ -152,6 +158,7 @@ def _selected_options(d: dict, form_or_data):
         has_rewrite_controls = form_or_data.get("has_rewrite_controls") == "1"
         raw_rewrites = form_or_data.getlist("rewrite")
         raw_ai_rewrites = form_or_data.getlist("ai_rewrite")
+        apply_ai_summary = form_or_data.get("apply_ai_summary") == "1"
         raw_mode = form_or_data.get("skill_mode")
         raw_placements = {
             k[len("placement_"):]: v
@@ -163,6 +170,7 @@ def _selected_options(d: dict, form_or_data):
         has_rewrite_controls = "rewrite" in form_or_data
         raw_rewrites = [str(x) for x in (form_or_data.get("rewrite") or [])]
         raw_ai_rewrites = [str(x) for x in (form_or_data.get("ai_rewrite") or [])]
+        apply_ai_summary = bool(form_or_data.get("apply_ai_summary"))
         raw_mode = form_or_data.get("skill_mode")
         raw_placements = dict(form_or_data.get("placements") or {})
 
@@ -190,6 +198,17 @@ def _selected_options(d: dict, form_or_data):
         selected_rewrites = [pair for pair in selected_rewrites if pair[0] not in ai_originals] + ai_pairs
 
     return chosen, selected_rewrites, skill_mode, (placements or None)
+
+
+def _selected_summary_override(d: dict, form_or_data) -> str | None:
+    if hasattr(form_or_data, "get"):
+        applied = form_or_data.get("apply_ai_summary") in ("1", True, "true")
+    else:
+        applied = False
+    if not applied:
+        return None
+    val = ((d.get("ai_summary") or {}).get("suggested_summary") or "").strip()
+    return val or None
 
 
 def _save_analysis(
@@ -304,17 +323,26 @@ def _build_tailored_bytes(
     selected_rewrites,
     skill_mode: str = "label",
     placements: dict | None = None,
+    summary_override: str | None = None,
 ):
     ext = d["file_ext"]
     skipped_bullets = []
     if ext == ".docx":
-        tailored = add_skills_to_docx(source, chosen, rewrites=selected_rewrites, skill_mode=skill_mode, placements=placements)
+        tailored = add_skills_to_docx(
+            source, chosen, rewrites=selected_rewrites, skill_mode=skill_mode,
+            placements=placements, summary_override=summary_override,
+        )
     elif ext == ".pdf":
         tailored, skipped_bullets = tailor_pdf(
-            source, chosen, rewrites=selected_rewrites, strict_bullets=False, skill_mode=skill_mode, placements=placements
+            source, chosen, rewrites=selected_rewrites, strict_bullets=False,
+            skill_mode=skill_mode, placements=placements,
+            summary_override=summary_override,
         )
     else:
-        tailored = add_skills_to_text(source, chosen, rewrites=selected_rewrites, skill_mode=skill_mode, placements=placements)
+        tailored = add_skills_to_text(
+            source, chosen, rewrites=selected_rewrites, skill_mode=skill_mode,
+            placements=placements, summary_override=summary_override,
+        )
     return tailored, skipped_bullets
 
 
@@ -410,6 +438,8 @@ def results(token):
         placement_map=placement_map,
         ai_status=get_ai_status(),
         ai_plan=d.get("ai_plan"),
+        ai_summary=d.get("ai_summary"),
+        ai_gap_coach=d.get("ai_gap_coach"),
         previous_score=d.get("previous_score"),
         previous_token=d.get("previous_token"),
     )
@@ -476,6 +506,72 @@ def auto_edit(token):
         return jsonify({"error": str(exc)}), exc.status_code
 
 
+def _run_ai_summary_for_token(token: str, form_or_data) -> tuple[dict, int]:
+    d = _load(token)
+    clear_flag = (
+        form_or_data.get("clear") in ("1", True, "true")
+        if hasattr(form_or_data, "get")
+        else False
+    )
+    json_path = RESULT_DIR / f"{token}.json"
+    if clear_flag:
+        d.pop("ai_summary", None)
+        json_path.write_text(json.dumps(d), encoding="utf-8")
+        return {"cleared": True}, 200
+    summary = generate_summary_rewrite(
+        resume_text=d.get("resume_text", ""),
+        job_text=d.get("job_text", ""),
+    )
+    d["ai_summary"] = summary
+    json_path.write_text(json.dumps(d), encoding="utf-8")
+    return summary, 200
+
+
+def _run_ai_gap_coach_for_token(token: str, form_or_data) -> tuple[dict, int]:
+    d = _load(token)
+    clear_flag = (
+        form_or_data.get("clear") in ("1", True, "true")
+        if hasattr(form_or_data, "get")
+        else False
+    )
+    json_path = RESULT_DIR / f"{token}.json"
+    if clear_flag:
+        d.pop("ai_gap_coach", None)
+        json_path.write_text(json.dumps(d), encoding="utf-8")
+        return {"cleared": True}, 200
+    r = d["result"]
+    coaching = generate_gap_coaching(
+        resume_text=d.get("resume_text", ""),
+        job_text=d.get("job_text", ""),
+        missing_hard=list(dict.fromkeys(r.get("hard_missing", []) + r.get("custom_missing", []))),
+        missing_soft=r.get("soft_missing", []),
+        missing_keywords=r.get("kw_missing", []),
+    )
+    d["ai_gap_coach"] = coaching
+    json_path.write_text(json.dumps(d), encoding="utf-8")
+    return coaching, 200
+
+
+@app.post("/results/<token>/ai-summary")
+def ai_summary_route(token):
+    _verify_csrf()
+    try:
+        payload, status = _run_ai_summary_for_token(token, request.form)
+        return jsonify(payload), status
+    except AIEditorError as exc:
+        return jsonify({"error": str(exc)}), exc.status_code
+
+
+@app.post("/results/<token>/ai-gap-coach")
+def ai_gap_coach_route(token):
+    _verify_csrf()
+    try:
+        payload, status = _run_ai_gap_coach_for_token(token, request.form)
+        return jsonify(payload), status
+    except AIEditorError as exc:
+        return jsonify({"error": str(exc)}), exc.status_code
+
+
 @app.post("/results/<token>/preview")
 def preview_score(token):
     """Compute an exact server-side before/after re-score for checked skills & rewrites."""
@@ -486,12 +582,14 @@ def preview_score(token):
         return jsonify({"error": "Job description is unavailable for this analysis."}), 400
 
     chosen, selected_rewrites, skill_mode, placements = _selected_options(d, request.form)
+    summary_override = _selected_summary_override(d, request.form)
     tailored_bytes = add_skills_to_text(
         d["resume_text"].encode("utf-8"),
         chosen,
         rewrites=selected_rewrites,
         skill_mode=skill_mode,
         placements=placements,
+        summary_override=summary_override,
     )
     tailored_text = tailored_bytes.decode("utf-8", errors="replace")
     contact = contact_info(tailored_text)
@@ -534,10 +632,12 @@ def reanalyze_tailored(token):
         abort(404)
     source = source_path.read_bytes()
     chosen, selected_rewrites, skill_mode, placements = _selected_options(d, request.form)
+    summary_override = _selected_summary_override(d, request.form)
 
     try:
         tailored, skipped = _build_tailored_bytes(
-            d, source, chosen, selected_rewrites, skill_mode=skill_mode, placements=placements
+            d, source, chosen, selected_rewrites, skill_mode=skill_mode,
+            placements=placements, summary_override=summary_override,
         )
     except ValueError as exc:
         flash(str(exc))
@@ -577,6 +677,7 @@ def download_resume(token):
     d = _load(token)
     is_fetch = request.headers.get("X-Requested-With") == "fetch"
     chosen, selected_rewrites, skill_mode, placements = _selected_options(d, request.form)
+    summary_override = _selected_summary_override(d, request.form)
     ext = d["file_ext"]
     source_path = RESULT_DIR / f"{token}.source{ext}"
     if not source_path.exists():
@@ -584,7 +685,8 @@ def download_resume(token):
     source = source_path.read_bytes()
     try:
         tailored, skipped_bullets = _build_tailored_bytes(
-            d, source, chosen, selected_rewrites, skill_mode=skill_mode, placements=placements
+            d, source, chosen, selected_rewrites, skill_mode=skill_mode,
+            placements=placements, summary_override=summary_override,
         )
     except ValueError as exc:
         if is_fetch:
@@ -623,6 +725,7 @@ def download_ats_docx(token):
     _verify_csrf()
     d = _load(token)
     chosen, selected_rewrites, skill_mode, placements = _selected_options(d, request.form)
+    summary_override = _selected_summary_override(d, request.form)
     data = generate_ats_docx(
         d["resume_text"],
         d["contact"],
@@ -631,6 +734,7 @@ def download_ats_docx(token):
         skill_mode=skill_mode,
         placements=placements,
         style_profile=d.get("style_profile"),
+        summary_override=summary_override,
     )
     return send_file(
         io.BytesIO(data),
@@ -662,6 +766,26 @@ def api_auto_edit(token):
     body = request.get_json(silent=True) if request.is_json else request.form
     try:
         payload, status = _run_auto_edit_for_token(token, body or {})
+        return jsonify(payload), status
+    except AIEditorError as exc:
+        return jsonify({"error": str(exc)}), exc.status_code
+
+
+@app.post("/api/ai/summary/<token>")
+def api_ai_summary(token):
+    body = request.get_json(silent=True) if request.is_json else request.form
+    try:
+        payload, status = _run_ai_summary_for_token(token, body or {})
+        return jsonify(payload), status
+    except AIEditorError as exc:
+        return jsonify({"error": str(exc)}), exc.status_code
+
+
+@app.post("/api/ai/gap-coach/<token>")
+def api_ai_gap_coach(token):
+    body = request.get_json(silent=True) if request.is_json else request.form
+    try:
+        payload, status = _run_ai_gap_coach_for_token(token, body or {})
         return jsonify(payload), status
     except AIEditorError as exc:
         return jsonify({"error": str(exc)}), exc.status_code

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,11 +17,13 @@ from pathlib import Path
 from .scoring import extract_sections
 from .suggestions import BULLET_RE
 
-DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GEMINI_FALLBACKS = ("gemini-3.1-flash-lite", "gemini-4-hydrogen")
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 _ENV_LOADED = False
 _PROJECT_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+_GEMINI_CLIENT_CACHE: dict[tuple[str, int], object] = {}
 
 _PLAN_SCHEMA = {
     "type": "object",
@@ -252,38 +255,46 @@ def _strip_json_fences(raw_text: str) -> str:
     return txt.strip()
 
 
-def _call_gemini(cfg: dict, prompt: str) -> dict:
-    try:
-        from google import genai
-    except ImportError as exc:
-        raise AIEditorError(
-            "GEMINI_API_KEY is set, but google-genai is not installed. Run: pip install -U google-genai",
-            status_code=503,
-        ) from exc
+def _gemini_model_candidates(primary: str) -> list[str]:
+    raw_fb = (os.environ.get("GEMINI_FALLBACK_MODELS") or "").strip()
+    extras = (
+        [m.strip() for m in raw_fb.split(",") if m.strip()]
+        if raw_fb
+        else list(DEFAULT_GEMINI_FALLBACKS)
+    )
+    return list(dict.fromkeys([primary, *extras]))
 
-    try:
-        client = genai.Client(api_key=cfg["api_key"])
-        interaction = client.interactions.create(
-            model=cfg["model"],
-            system_instruction=_SYSTEM_INSTRUCTION,
-            input=prompt,
-            store=False,
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": _PLAN_SCHEMA,
-            },
+
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "503",
+            "429",
+            "service_unavailable",
+            "unavailable",
+            "high demand",
+            "overloaded",
+            "temporarily",
+            "resource_exhausted",
+            "rate limit",
         )
-        raw_text = _strip_json_fences(interaction.output_text or "")
-    except Exception as exc:
-        raise AIEditorError(f"Gemini API request failed: {exc}", status_code=502) from exc
+    )
 
-    if not raw_text:
-        raise AIEditorError("Gemini returned an empty response. Please try again.", status_code=502)
-    try:
-        return json.loads(raw_text)
-    except json.JSONDecodeError as exc:
-        raise AIEditorError("Gemini returned malformed JSON. Please try again.", status_code=502) from exc
+
+def _get_gemini_client(genai_mod, api_key: str):
+    """Reuse genai.Client per (api_key, Client class) to keep HTTP/TLS connections warm."""
+    cache_key = (api_key, id(genai_mod.Client))
+    client = _GEMINI_CLIENT_CACHE.get(cache_key)
+    if client is None:
+        client = genai_mod.Client(api_key=api_key)
+        _GEMINI_CLIENT_CACHE[cache_key] = client
+    return client
+
+
+def _call_gemini(cfg: dict, prompt: str) -> tuple[dict, str, list[str]]:
+    return _call_structured(cfg, _SYSTEM_INSTRUCTION, prompt, _PLAN_SCHEMA)
 
 
 def _post_openai_json(url: str, payload: dict, api_key: str | None) -> dict:
@@ -467,30 +478,305 @@ def generate_auto_edit_plan(
     request_data = {
         "confirmed_missing_skills_to_place": clean_skills,
         "allowed_skill_targets": skills_targets,
-        "missing_soft_skills_context_only": list(missing_soft_skills or [])[:12],
-        "missing_jd_keywords_context_only": list(missing_keywords or [])[:15],
+        "missing_soft_skills_context_only": list(missing_soft_skills or [])[:10],
+        "missing_jd_keywords_context_only": list(missing_keywords or [])[:12],
         "candidate_bullets": candidate_bullets,
-        "job_description_excerpt": (job_text or "")[:3500],
-        "resume_excerpt": (resume_text or "")[:4500],
+        "job_description_excerpt": (job_text or "")[:2400],
+        "resume_excerpt": (resume_text or "")[:3200],
     }
     prompt = (
         "Analyze the structured data below and return a JSON edit plan with:\n"
         "- `skill_placements`: place each skill in `confirmed_missing_skills_to_place` into its best `target_key` from `allowed_skill_targets`.\n"
         "- `bullet_rewrites`: rewrite weak/unfocused bullets from `candidate_bullets` (copy `original` verbatim) to be concise, action-verb-led, and aligned to the JD without inventing any facts or numbers.\n"
         "- `summary_note`: 1-2 sentence summary of changes.\n\n"
-        + json.dumps(request_data, ensure_ascii=False, indent=2)
+        + json.dumps(request_data, ensure_ascii=False, separators=(",", ":"))
     )
 
+    used_model = cfg["model"]
+    fallback_notes: list[str] = []
     if cfg["provider"] == "gemini":
-        raw = _call_gemini(cfg, prompt)
+        raw, used_model, fallback_notes = _call_gemini(cfg, prompt)
     else:
         raw = _call_openai_compatible(cfg, prompt)
 
-    return _validate_plan(
+    plan = _validate_plan(
         raw,
         allowed_skills=clean_skills,
         valid_target_keys=valid_target_keys,
         candidate_bullets=candidate_bullets,
         provider=cfg["provider"],
-        model=cfg["model"],
+        model=used_model,
     )
+    if fallback_notes:
+        plan["warnings"] = fallback_notes + plan["warnings"]
+    return plan
+
+
+_SUMMARY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "suggested_summary": {"type": "string"},
+        "reason": {"type": "string"},
+        "keywords_woven": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+    },
+    "required": ["suggested_summary", "reason", "keywords_woven"],
+}
+
+_SUMMARY_SYSTEM = """You are a factual ATS resume editor.
+Rewrite (or concisely draft if absent) a 2-3 sentence Professional Summary tailored to the job description.
+Rules (mandatory):
+1. NEVER invent employers, degrees, dates, years of experience, metrics, or unverified skills.
+2. Use only facts, tools, and strengths actually present in the resume excerpt.
+3. Keep it crisp, natural, and under 65 words. No buzzword fluff, no first-person pronouns ("I", "my").
+4. Return strictly valid JSON matching the schema."""
+
+_GAP_COACH_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "overview": {"type": "string"},
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "term": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["phrased_differently", "truly_missing", "nice_to_have"],
+                    },
+                    "explanation": {"type": "string"},
+                    "bullet_idea": {"type": "string"},
+                },
+                "required": ["term", "status", "explanation", "bullet_idea"],
+            },
+        },
+    },
+    "required": ["overview", "items"],
+}
+
+_GAP_COACH_SYSTEM = """You are a practical, honest ATS career coach.
+For each missing skill/keyword provided, compare it carefully against the resume excerpt and classify it as:
+- `phrased_differently`: the candidate already demonstrates the concept under different wording in the resume.
+- `truly_missing`: core requirement not evidenced in the resume (do NOT tell the candidate to lie or add it if untrue).
+- `nice_to_have`: helpful or secondary term.
+Give a concise 1-sentence `explanation` and a short truthful `bullet_idea` (or a learning/framing suggestion if truly missing).
+Return strictly valid JSON matching the schema."""
+
+
+def _call_structured(cfg: dict, system_instruction: str, prompt: str, schema: dict) -> tuple[dict, str, list[str]]:
+    """Call Gemini (with retry + fallback models) or OpenAI-compatible endpoint with a custom JSON schema."""
+    if cfg["provider"] == "gemini":
+        try:
+            from google import genai
+        except ImportError as exc:
+            raise AIEditorError(
+                "GEMINI_API_KEY is set, but google-genai is not installed. Run: pip install -U google-genai",
+                status_code=503,
+            ) from exc
+
+        client = _get_gemini_client(genai, cfg["api_key"])
+        candidates = _gemini_model_candidates(cfg["model"])
+        last_exc = None
+        used_model = cfg["model"]
+        raw_text = ""
+        notes: list[str] = []
+        for idx, model_name in enumerate(candidates):
+            # Fail over immediately on 503/429 when another fallback model is available.
+            attempts = 1 if len(candidates) > 1 else 2
+            for attempt in range(attempts):
+                try:
+                    interaction = client.interactions.create(
+                        model=model_name,
+                        system_instruction=system_instruction,
+                        input=prompt,
+                        store=False,
+                        response_format={
+                            "type": "text",
+                            "mime_type": "application/json",
+                            "schema": schema,
+                        },
+                    )
+                    raw_text = _strip_json_fences(interaction.output_text or "")
+                    used_model = model_name
+                    if idx > 0:
+                        notes.append(f"Used fallback model {model_name} because {cfg['model']} was temporarily busy.")
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if not _is_transient_gemini_error(exc):
+                        raise AIEditorError(f"Gemini API request failed: {exc}", status_code=502) from exc
+                    if attempt + 1 < attempts:
+                        time.sleep(0.3)
+            if last_exc is None:
+                break
+        if last_exc is not None:
+            if _is_transient_gemini_error(last_exc):
+                raise AIEditorError(
+                    f"Gemini is temporarily overloaded across {', '.join(candidates)}. "
+                    "Please wait a moment and try again, or set GEMINI_MODEL in .env.",
+                    status_code=503,
+                ) from last_exc
+            raise AIEditorError(f"Gemini API request failed: {last_exc}", status_code=502) from last_exc
+        if not raw_text:
+            raise AIEditorError("Gemini returned an empty response. Please try again.", status_code=502)
+        try:
+            return json.loads(raw_text), used_model, notes
+        except json.JSONDecodeError as exc:
+            raise AIEditorError("Gemini returned malformed JSON. Please try again.", status_code=502) from exc
+
+    # OpenAI-compatible fallback
+    endpoint = f"{cfg['base_url']}/chat/completions"
+    base_payload = {
+        "model": cfg["model"],
+        "temperature": 0.2,
+        "messages": [
+            {"role": "system", "content": system_instruction},
+            {"role": "user", "content": prompt + "\n\nRespond with ONLY valid JSON matching the schema."},
+        ],
+        "response_format": {"type": "json_object"},
+    }
+    try:
+        try:
+            body = _post_openai_json(endpoint, base_payload, cfg["api_key"])
+        except urllib.error.HTTPError as http_err:
+            if http_err.code == 400:
+                retry = dict(base_payload)
+                retry.pop("response_format", None)
+                body = _post_openai_json(endpoint, retry, cfg["api_key"])
+            else:
+                raise AIEditorError(f"Custom AI endpoint returned HTTP {http_err.code}.", status_code=502) from http_err
+        content = body["choices"][0]["message"]["content"]
+        if isinstance(content, list):
+            content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+        return json.loads(_strip_json_fences(str(content or ""))), cfg["model"], []
+    except AIEditorError:
+        raise
+    except Exception as exc:
+        raise AIEditorError(f"Custom AI endpoint request failed: {exc}", status_code=502) from exc
+
+
+def extract_summary_text(resume_text: str) -> str:
+    """Return the existing Summary / Objective / Profile body text, or '' if absent."""
+    return (extract_sections(resume_text or "").get("summary") or "").strip()
+
+
+def generate_summary_rewrite(*, resume_text: str, job_text: str) -> dict:
+    """Tailor an existing Summary/Objective to the target JD (or draft one strictly from resume facts)."""
+    cfg = _resolve_config()
+    if not cfg["available"]:
+        raise AIEditorError(cfg["reason"] or "Automatic AI mode is not configured.", status_code=503)
+
+    original = extract_summary_text(resume_text)
+    payload = {
+        "existing_summary": original[:1200] if original else "",
+        "resume_excerpt": (resume_text or "")[:4500],
+        "job_description_excerpt": (job_text or "")[:3000],
+    }
+    prompt = (
+        "Tailor the candidate's professional summary for the job description below using ONLY factual details from the resume.\n\n"
+        + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    )
+    raw, used_model, notes = _call_structured(cfg, _SUMMARY_SYSTEM, prompt, _SUMMARY_SCHEMA)
+    suggested = _norm_ws(str(raw.get("suggested_summary") or ""))[:650]
+    if not suggested:
+        raise AIEditorError("AI did not return a summary suggestion. Please try again.", status_code=502)
+    woven = [
+        _norm_ws(str(k))[:40]
+        for k in (raw.get("keywords_woven") or [])
+        if str(k).strip()
+    ][:10]
+    return {
+        "provider": cfg["provider"],
+        "model": used_model,
+        "has_original": bool(original),
+        "original_summary": original,
+        "suggested_summary": suggested,
+        "reason": _norm_ws(str(raw.get("reason") or ""))[:220] or "Aligned summary wording with the target role.",
+        "keywords_woven": woven,
+        "warnings": notes,
+    }
+
+
+def generate_gap_coaching(
+    *,
+    resume_text: str,
+    job_text: str,
+    missing_hard: list[str] | None = None,
+    missing_soft: list[str] | None = None,
+    missing_keywords: list[str] | None = None,
+) -> dict:
+    """Classify missing skills/keywords as phrased differently vs truly missing vs nice to have."""
+    cfg = _resolve_config()
+    if not cfg["available"]:
+        raise AIEditorError(cfg["reason"] or "Automatic AI mode is not configured.", status_code=503)
+
+    hard = list(dict.fromkeys(s.strip() for s in (missing_hard or []) if s and s.strip()))[:10]
+    soft = list(dict.fromkeys(s.strip() for s in (missing_soft or []) if s and s.strip()))[:6]
+    kws = list(dict.fromkeys(s.strip() for s in (missing_keywords or []) if s and s.strip()))[:10]
+    if not (hard or soft or kws):
+        return {
+            "provider": cfg["provider"],
+            "model": cfg["model"],
+            "overview": "No missing skills or keywords were detected to coach.",
+            "items": [],
+            "warnings": [],
+        }
+
+    term_category: dict[str, tuple[str, str]] = {}
+    for t in hard:
+        term_category[t.lower()] = (t, "hard")
+    for t in soft:
+        term_category.setdefault(t.lower(), (t, "soft"))
+    for t in kws:
+        term_category.setdefault(t.lower(), (t, "keyword"))
+
+    payload = {
+        "missing_hard_skills": hard,
+        "missing_soft_skills": soft,
+        "missing_jd_keywords": kws,
+        "resume_excerpt": (resume_text or "")[:4500],
+        "job_description_excerpt": (job_text or "")[:2800],
+    }
+    prompt = (
+        "Review each missing item against the resume and classify it as `phrased_differently`, `truly_missing`, or `nice_to_have`. "
+        "Copy each `term` exactly from the provided missing lists.\n\n"
+        + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    )
+    raw, used_model, notes = _call_structured(cfg, _GAP_COACH_SYSTEM, prompt, _GAP_COACH_SCHEMA)
+
+    valid_statuses = {"phrased_differently", "truly_missing", "nice_to_have"}
+    items = []
+    seen = set()
+    for entry in (raw.get("items") or []):
+        if not isinstance(entry, dict):
+            continue
+        t_raw = str(entry.get("term") or "").strip().lower()
+        match = term_category.get(t_raw)
+        if not match or t_raw in seen:
+            continue
+        canon, cat = match
+        status = str(entry.get("status") or "truly_missing").strip().lower()
+        if status not in valid_statuses:
+            status = "truly_missing"
+        seen.add(t_raw)
+        items.append({
+            "term": canon,
+            "category": cat,
+            "status": status,
+            "explanation": _norm_ws(str(entry.get("explanation") or ""))[:240],
+            "bullet_idea": _norm_ws(str(entry.get("bullet_idea") or ""))[:260],
+        })
+        if len(items) >= 18:
+            break
+
+    return {
+        "provider": cfg["provider"],
+        "model": used_model,
+        "overview": _norm_ws(str(raw.get("overview") or ""))[:300] or f"Reviewed {len(items)} gap item(s) against your resume.",
+        "items": items,
+        "warnings": notes,
+    }

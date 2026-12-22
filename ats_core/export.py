@@ -663,6 +663,7 @@ def add_skills_to_docx(
     rewrites=None,
     skill_mode: str = "label",
     placements: dict | None = None,
+    summary_override: str | None = None,
 ) -> bytes:
     skills = _selected_skills(skills)
     allowed_map = _rewrites_map(rewrites)
@@ -671,6 +672,52 @@ def add_skills_to_docx(
         DocxParagraph(element, doc)
         for element in doc._element.body.iter(qn("w:p"))
     ]
+
+    if summary_override and summary_override.strip():
+        new_summary = summary_override.strip()
+        sum_idx = next(
+            (i for i, p in enumerate(paragraphs) if match_top_level_section(p.text) == "summary"),
+            None,
+        )
+        if sum_idx is not None:
+            sum_end = next(
+                (i for i in range(sum_idx + 1, len(paragraphs)) if match_top_level_section(paragraphs[i].text) or _is_section_boundary(paragraphs[i].text)),
+                len(paragraphs),
+            )
+            body_paras = [p for p in paragraphs[sum_idx + 1:sum_end] if p.text.strip()]
+            if body_paras:
+                first_p = body_paras[0]
+                ref_run = _pick_docx_run([r for r in first_p.runs if r.text], prefer_bold=False)
+                for r in list(first_p.runs):
+                    r.text = ""
+                if first_p.runs:
+                    first_p.runs[0].text = new_summary
+                else:
+                    nr = first_p.add_run(new_summary)
+                    _copy_run_properties(nr, ref_run)
+                for extra_p in body_paras[1:]:
+                    extra_p._p.getparent().remove(extra_p._p)
+            else:
+                el = OxmlElement("w:p")
+                paragraphs[sum_idx]._p.addnext(el)
+                DocxParagraph(el, paragraphs[sum_idx]._parent).add_run(new_summary)
+            paragraphs = [DocxParagraph(element, doc) for element in doc._element.body.iter(qn("w:p"))]
+        else:
+            first_sec = next(
+                (i for i, p in enumerate(paragraphs) if match_top_level_section(p.text) in ("experience", "projects", "education", "skills")),
+                None,
+            )
+            if first_sec is not None:
+                anchor = paragraphs[first_sec]
+                h_el = OxmlElement("w:p")
+                s_el = OxmlElement("w:p")
+                anchor._p.addprevious(h_el)
+                anchor._p.addprevious(s_el)
+                hp = DocxParagraph(h_el, anchor._parent)
+                hp.add_run("Summary").bold = True
+                sp = DocxParagraph(s_el, anchor._parent)
+                sp.add_run(new_summary)
+                paragraphs = [DocxParagraph(element, doc) for element in doc._element.body.iter(qn("w:p"))]
 
     for paragraph in paragraphs:
         original = paragraph.text
@@ -885,35 +932,451 @@ def _locate_pdf_bullet_target(document, page, original: str, improved: str, dry_
     }, None
 
 
+def _wrap_words_to_lines(
+    text: str,
+    first_max_width: float,
+    cont_max_width: float,
+    fontname: str,
+    fontsize: float,
+    font_obj=None,
+) -> list[str]:
+    """Wrap prose (bullets or summary) by words within exact pixel widths."""
+    words = (text or "").split()
+    if not words:
+        return []
+    lines: list[str] = []
+    current = ""
+    limit = max(first_max_width, 40.0)
+    for w in words:
+        candidate = w if not current else (current + " " + w)
+        if current and _measure_text(candidate, fontname, fontsize, font_obj) > limit:
+            lines.append(current)
+            current = w
+            limit = max(cont_max_width, 40.0)
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _locate_pdf_bullet_block(document, page, original: str, improved: str):
+    """Locate a single-line OR wrapped multi-line/multi-span PDF bullet block for reflow replacement."""
+    page_lines = [
+        (page.number, line, line.get("spans", []))
+        for block in page.get_text("dict")["blocks"]
+        for line in block.get("lines", [])
+        if _normalize_text("".join(s.get("text", "") for s in line.get("spans", []))).strip()
+    ]
+    page_lines = _merge_pdf_visual_lines(page_lines)
+    if not page_lines:
+        return None
+
+    norm_orig = re.sub(r"\s+", " ", _normalize_pdf_text(original).strip()).lower()
+    orig_words = norm_orig.split()
+    if len(orig_words) < 2:
+        return None
+    anchor_3 = " ".join(orig_words[:min(3, len(orig_words))])
+    anchor_2 = " ".join(orig_words[:2])
+
+    start_idx = None
+    for idx, (_, line, spans) in enumerate(page_lines):
+        raw_line = _normalize_pdf_text("".join(s.get("text", "") for s in spans)).strip()
+        low_line = re.sub(r"\s+", " ", raw_line).lower()
+        stripped_low = re.sub(r"^[•*▪●◦‣▸►–\-]\s*", "", low_line)
+        if norm_orig in stripped_low or stripped_low.startswith(anchor_3) or (len(anchor_2) >= 10 and stripped_low.startswith(anchor_2)):
+            # Verify enough words overlap so we don't match an unrelated bullet.
+            start_idx = idx
+            break
+    if start_idx is None:
+        return None
+
+    _, first_line, first_spans = page_lines[start_idx]
+    first_box = pymupdf.Rect(first_line["bbox"])
+    first_raw = _normalize_pdf_text("".join(s.get("text", "") for s in first_spans)).strip()
+    bm = re.match(r"^([•*▪●◦‣▸►–\-]\s*)", first_raw)
+    bullet_prefix = bm.group(1) if bm else ""
+    reg_span = _pick_regular_span(first_spans)
+    fontsize = float(reg_span.get("size", 9.5))
+    line_height = max(fontsize * 1.22, first_box.height)
+
+    # Gather continuation lines belonging to this same wrapped bullet.
+    block_lines = [(first_line, first_spans)]
+    cur_box = pymupdf.Rect(first_box)
+    combined_norm = re.sub(r"^[•*▪●◦‣▸►–\-]\s*", "", re.sub(r"\s+", " ", first_raw).lower())
+    for _, nxt_line, nxt_spans in page_lines[start_idx + 1:]:
+        if len(combined_norm) >= len(norm_orig) + 4 and norm_orig in combined_norm:
+            break
+        nxt_box = pymupdf.Rect(nxt_line["bbox"])
+        nxt_raw = _normalize_pdf_text("".join(s.get("text", "") for s in nxt_spans)).strip()
+        if not nxt_raw:
+            break
+        # Stop at blank vertical gap, new bullet, or new section heading.
+        if nxt_box.y0 - cur_box.y1 > max(line_height * 0.65, 6.0):
+            break
+        if re.match(r"^[•*▪●◦‣▸►–\-]\s+", nxt_raw):
+            break
+        if match_top_level_section(nxt_raw) or _is_section_boundary(nxt_raw):
+            break
+        # Continuation must sit close to the bullet's left edge.
+        if nxt_box.x0 > first_box.x0 + 48 or nxt_box.x0 < first_box.x0 - 20:
+            break
+        block_lines.append((nxt_line, nxt_spans))
+        combined_norm = (combined_norm + " " + re.sub(r"\s+", " ", nxt_raw).lower()).strip()
+        cur_box = nxt_box
+
+    # Require reasonable overlap with original bullet text to prevent wrong-line edits.
+    orig_word_set = {w.strip(".,;:") for w in orig_words if len(w) > 2}
+    found_word_set = {w.strip(".,;:") for w in combined_norm.split() if len(w) > 2}
+    if orig_word_set and (len(orig_word_set & found_word_set) / len(orig_word_set)) < 0.6:
+        return None
+
+    union_rect = pymupdf.Rect(first_box)
+    for bline, _ in block_lines[1:]:
+        union_rect |= pymupdf.Rect(bline["bbox"])
+    cont_x0 = pymupdf.Rect(block_lines[1][0]["bbox"]).x0 if len(block_lines) > 1 else first_box.x0
+    if bullet_prefix and len(block_lines) == 1:
+        cont_x0 = first_box.x0
+
+    right_limit = _column_right_limit(page, union_rect, reg_span.get("origin", (0, first_box.y1 - 2))[1])
+    # Give single-column lines the natural page margin if the original text stopped short.
+    if right_limit < first_box.x0 + 180 and _page_is_single_column_below(page, union_rect.y1):
+        right_limit = page.rect.width - 36
+
+    new_text = (bullet_prefix + improved.strip()) if bullet_prefix else improved.strip()
+    fontname, used_fallback, font_obj, font_source = _pdf_font_info(document, page, reg_span, sample_text=new_text)
+    bg_color = _sample_background_color(page, union_rect)
+    first_baseline = float(reg_span.get("origin", (first_box.x0, first_box.y1 - 2))[1])
+    return {
+        "mode": "block_reflow",
+        "block_rect": union_rect,
+        "first_x0": first_box.x0,
+        "cont_x0": cont_x0,
+        "right_limit": right_limit,
+        "first_baseline": first_baseline,
+        "new_text": new_text,
+        "fontname": fontname,
+        "font_obj": font_obj,
+        "font_source": font_source,
+        "fontsize": fontsize,
+        "line_height": line_height,
+        "color": _pdf_color(reg_span),
+        "bg_color": bg_color,
+        "tinted": _is_tinted(bg_color),
+        "fallback_font": used_fallback,
+    }
+
+
+def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
+    """Replace a PDF text block (bullet or summary), shifting lower content down cleanly when taller."""
+    page = document[page_number]
+    w, h = page.rect.width, page.rect.height
+    rect = pymupdf.Rect(plan["block_rect"])
+    first_x0 = float(plan["first_x0"])
+    cont_x0 = float(plan["cont_x0"])
+    right_limit = float(plan["right_limit"])
+    first_baseline = float(plan["first_baseline"])
+    fontname = plan["fontname"]
+    font_obj = plan.get("font_obj")
+    font_source = plan.get("font_source")
+    fontsize = float(plan["fontsize"])
+    line_height = float(plan["line_height"])
+    color = plan["color"]
+    bg_color = plan.get("bg_color", (1, 1, 1))
+    new_text = plan["new_text"]
+
+    first_max = max(right_limit - first_x0, 60.0)
+    cont_max = max(right_limit - cont_x0, 60.0)
+    lines = _wrap_words_to_lines(new_text, first_max, cont_max, fontname, fontsize, font_obj=font_obj)
+    if not lines:
+        return
+
+    pad_rect = pymupdf.Rect(max(rect.x0 - 0.8, 0), max(rect.y0 - 0.6, 0), min(rect.x1 + 0.8, w), min(rect.y1 + 0.8, h))
+    needed_height = len(lines) * line_height
+    old_height = max(pad_rect.height, line_height)
+    extra_needed = needed_height - old_height
+
+    # Case A: fits inside existing block height — simple clean in-place redact + redraw.
+    if extra_needed <= 2.5:
+        page.add_redact_annot(pad_rect, fill=bg_color, cross_out=False)
+        page.apply_redactions(images=0, graphics=0)
+        _ensure_page_font(page, fontname, font_source)
+        y = first_baseline
+        for idx, tline in enumerate(lines):
+            lx = first_x0 if idx == 0 else cont_x0
+            page.insert_text((lx, y), tline, fontname=fontname, fontsize=fontsize, color=color)
+            y += line_height
+        return
+
+    # Case B: taller than original — vector slice-shift lower content downward.
+    shift_pt = extra_needed + 1.5
+    content_bottom = _page_content_bottom(page)
+    can_shift = (
+        _page_is_single_column_below(page, pad_rect.y1)
+        and (content_bottom + shift_pt <= h - 14)
+    )
+    if can_shift:
+        # Redact old block first on a snapshot copy so bands contain zero old text.
+        page.add_redact_annot(pad_rect, fill=bg_color, cross_out=False)
+        page.apply_redactions(images=0, graphics=0)
+        src_bytes = document.tobytes()
+        orig_links = list(page.get_links())
+        new_page = document.new_page(pno=page_number, width=w, height=h)
+
+        def _paste_band(src_rect: pymupdf.Rect, dst_rect: pymupdf.Rect) -> None:
+            sdoc = pymupdf.open(stream=src_bytes, filetype="pdf")
+            try:
+                sp = sdoc[page_number]
+                if src_rect.y0 > 0.5:
+                    sp.add_redact_annot(pymupdf.Rect(0, 0, w, src_rect.y0), fill=False, cross_out=False)
+                if src_rect.y1 < h - 0.5:
+                    sp.add_redact_annot(pymupdf.Rect(0, src_rect.y1, w, h), fill=False, cross_out=False)
+                if src_rect.y0 > 0.5 or src_rect.y1 < h - 0.5:
+                    sp.apply_redactions(images=0, graphics=0)
+                new_page.show_pdf_page(dst_rect, sdoc, page_number, clip=src_rect)
+            finally:
+                sdoc.close()
+
+        split_top = pad_rect.y0
+        split_bot = pad_rect.y1
+        if split_top > 0.5:
+            _paste_band(pymupdf.Rect(0, 0, w, split_top), pymupdf.Rect(0, 0, w, split_top))
+
+        # Draw wrapped replacement block cleanly inside the opened space.
+        _ensure_page_font(new_page, fontname, font_source)
+        y = first_baseline
+        for idx, tline in enumerate(lines):
+            lx = first_x0 if idx == 0 else cont_x0
+            new_page.insert_text((lx, y), tline, fontname=fontname, fontsize=fontsize, color=color)
+            y += line_height
+
+        # Shift everything below the old block downward.
+        tail_src_end = max(split_bot, h - shift_pt)
+        if tail_src_end > split_bot:
+            _paste_band(
+                pymupdf.Rect(0, split_bot, w, tail_src_end),
+                pymupdf.Rect(0, split_bot + shift_pt, w, tail_src_end + shift_pt),
+            )
+
+        for link in orig_links:
+            fr = link.get("from")
+            if fr is None:
+                continue
+            r = pymupdf.Rect(fr)
+            if r.y0 >= split_bot - 1:
+                lc = dict(link)
+                lc["from"] = pymupdf.Rect(r.x0, r.y0 + shift_pt, r.x1, r.y1 + shift_pt)
+                try:
+                    new_page.insert_link(lc)
+                except Exception:
+                    pass
+
+        document.delete_page(page_number + 1)
+        return
+
+    # Case C: page is too tight / multi-column to shift — gently scale down inside original rect.
+    chosen_size = fontsize
+    chosen_lh = line_height
+    chosen_lines = lines
+    for scale in (0.94, 0.88, 0.82, 0.76, 0.70):
+        cand_size = max(round(fontsize * scale, 2), 6.8)
+        cand_lh = max(cand_size * 1.08, cand_size + 0.8)
+        cand_lines = _wrap_words_to_lines(new_text, first_max, cont_max, fontname, cand_size, font_obj=font_obj)
+        chosen_size, chosen_lh, chosen_lines = cand_size, cand_lh, cand_lines
+        if len(cand_lines) * cand_lh <= old_height + 2.5:
+            break
+
+    page.add_redact_annot(pad_rect, fill=bg_color, cross_out=False)
+    page.apply_redactions(images=0, graphics=0)
+    _ensure_page_font(page, fontname, font_source)
+    y = pad_rect.y0 + chosen_size * 0.92
+    for idx, tline in enumerate(chosen_lines):
+        lx = first_x0 if idx == 0 else cont_x0
+        page.insert_text((lx, y), tline, fontname=fontname, fontsize=chosen_size, color=color)
+        y += chosen_lh
+
+
+def _apply_pdf_summary_override(document, summary_override: str) -> None:
+    """Replace an existing PDF Summary/Objective section (or insert above first section)."""
+    text = (summary_override or "").strip()
+    if not text:
+        return
+
+    summary_heading = None
+    first_section = None
+    body_lines = []
+    in_summary = False
+
+    for page_number, page in enumerate(document):
+        page_lines = [
+            (page_number, line, line.get("spans", []))
+            for block in page.get_text("dict")["blocks"]
+            for line in block.get("lines", [])
+            if _normalize_text("".join(s.get("text", "") for s in line.get("spans", []))).strip()
+        ]
+        page_lines = _merge_pdf_visual_lines(page_lines)
+        for _, line, spans in page_lines:
+            ltext = _normalize_text("".join(s.get("text", "") for s in spans)).strip()
+            sec = match_top_level_section(ltext)
+            if first_section is None and sec in ("experience", "projects", "education", "skills"):
+                first_section = (page_number, line, spans)
+            if sec == "summary" and summary_heading is None:
+                summary_heading = (page_number, line, spans)
+                in_summary = True
+                continue
+            if in_summary:
+                if (sec and sec != "summary") or _is_section_boundary(ltext):
+                    in_summary = False
+                    break
+                body_lines.append((page_number, line, spans))
+        if summary_heading and not in_summary:
+            break
+
+    if summary_heading and body_lines:
+        pno = body_lines[0][0]
+        first_box = pymupdf.Rect(body_lines[0][1]["bbox"])
+        union = pymupdf.Rect(first_box)
+        for bpno, bline, _ in body_lines[1:]:
+            if bpno != pno:
+                break
+            union |= pymupdf.Rect(bline["bbox"])
+        page = document[pno]
+        reg_span = _pick_regular_span(body_lines[0][2])
+        fontsize = float(reg_span.get("size", 9.5))
+        lh = max(fontsize * 1.24, first_box.height)
+        fontname, used_fb, fobj, fsrc = _pdf_font_info(document, page, reg_span, sample_text=text)
+        bg = _sample_background_color(page, union)
+        right_lim = page.rect.width - max(36.0, first_box.x0)
+        plan = {
+            "block_rect": union,
+            "first_x0": first_box.x0,
+            "cont_x0": first_box.x0,
+            "right_limit": right_lim,
+            "first_baseline": float(reg_span.get("origin", (first_box.x0, first_box.y1 - 2))[1]),
+            "new_text": text,
+            "fontname": fontname,
+            "font_obj": fobj,
+            "font_source": fsrc,
+            "fontsize": fontsize,
+            "line_height": lh,
+            "color": _pdf_color(reg_span),
+            "bg_color": bg,
+            "fallback_font": used_fb,
+        }
+        _apply_pdf_block_reflow(document, pno, plan)
+        return
+
+    # No Summary section found: insert compact SUMMARY heading + paragraph above the first major section.
+    if first_section is not None:
+        pno, fline, fspans = first_section
+        page = document[pno]
+        w, h = page.rect.width, page.rect.height
+        fbox = pymupdf.Rect(fline["bbox"])
+        bold_span = _pick_bold_span(fspans)
+        reg_span = _pick_regular_span(fspans)
+        h_size = float(bold_span.get("size", 10.5))
+        b_size = min(float(reg_span.get("size", 9.5)), h_size - 0.5) if h_size > 9 else 9.0
+        b_size = max(b_size, 8.5)
+        b_lh = max(b_size * 1.22, 10.5)
+        h_font, _, _, h_src = _pdf_font_info(document, page, bold_span, sample_text="SUMMARY")
+        b_font, _, b_fobj, b_src = _pdf_font_info(document, page, reg_span, sample_text=text)
+        x0 = fbox.x0
+        right_lim = w - max(36.0, x0)
+        lines = _wrap_words_to_lines(text, right_lim - x0, right_lim - x0, b_font, b_size, font_obj=b_fobj)
+        insert_height = h_size + 5.0 + len(lines) * b_lh + 8.0
+        content_bottom = _page_content_bottom(page)
+        if not (_page_is_single_column_below(page, fbox.y0) and content_bottom + insert_height <= h - 14):
+            return
+
+        src_bytes = document.tobytes()
+        orig_links = list(page.get_links())
+        new_page = document.new_page(pno=pno, width=w, height=h)
+
+        def _paste_band(src_rect: pymupdf.Rect, dst_rect: pymupdf.Rect) -> None:
+            sdoc = pymupdf.open(stream=src_bytes, filetype="pdf")
+            try:
+                sp = sdoc[pno]
+                if src_rect.y0 > 0.5:
+                    sp.add_redact_annot(pymupdf.Rect(0, 0, w, src_rect.y0), fill=False, cross_out=False)
+                if src_rect.y1 < h - 0.5:
+                    sp.add_redact_annot(pymupdf.Rect(0, src_rect.y1, w, h), fill=False, cross_out=False)
+                if src_rect.y0 > 0.5 or src_rect.y1 < h - 0.5:
+                    sp.apply_redactions(images=0, graphics=0)
+                new_page.show_pdf_page(dst_rect, sdoc, pno, clip=src_rect)
+            finally:
+                sdoc.close()
+
+        split_y = max(fbox.y0 - 4.0, 0.0)
+        if split_y > 0.5:
+            _paste_band(pymupdf.Rect(0, 0, w, split_y), pymupdf.Rect(0, 0, w, split_y))
+
+        _ensure_page_font(new_page, h_font, h_src)
+        _ensure_page_font(new_page, b_font, b_src)
+        hy = split_y + h_size + 1.0
+        new_page.insert_text((x0, hy), "SUMMARY", fontname=h_font, fontsize=h_size, color=_pdf_color(bold_span))
+        by = hy + b_lh + 2.0
+        for tline in lines:
+            new_page.insert_text((x0, by), tline, fontname=b_font, fontsize=b_size, color=_pdf_color(reg_span))
+            by += b_lh
+
+        tail_end = max(split_y, h - insert_height)
+        if tail_end > split_y:
+            _paste_band(
+                pymupdf.Rect(0, split_y, w, tail_end),
+                pymupdf.Rect(0, split_y + insert_height, w, tail_end + insert_height),
+            )
+        for link in orig_links:
+            fr = link.get("from")
+            if fr is None:
+                continue
+            r = pymupdf.Rect(fr)
+            if r.y0 >= split_y - 1:
+                lc = dict(link)
+                lc["from"] = pymupdf.Rect(r.x0, r.y0 + insert_height, r.x1, r.y1 + insert_height)
+                try:
+                    new_page.insert_link(lc)
+                except Exception:
+                    pass
+        document.delete_page(pno + 1)
+
+
 def _replace_pdf_bullets(document, rewrites, strict: bool = False) -> list[str]:
     skipped = []
     for original, improved in rewrites:
         found = False
         failure = None
-        for page in document:
+        for page_index in range(len(document)):
+            page = document[page_index]
+            # 1. Fast exact single-line in-place replacement (preserves inline mixed spans when it fits).
             plan, err = _locate_pdf_bullet_target(document, page, original, improved)
-            if err:
-                failure = err
+            if plan is not None:
+                bounds = pymupdf.Rect(plan["bounds"])
+                bounds.x0 -= 0.5
+                bounds.x1 += 0.5
+                bounds.y0 -= 0.5
+                bounds.y1 += 0.5
+                page.add_redact_annot(bounds, fill=plan["bg_color"], cross_out=False)
+                page.apply_redactions(images=0, graphics=0)
+                _ensure_page_font(page, plan["fontname"], plan.get("font_source"))
+                page.insert_text(
+                    (bounds.x0 + 0.5, plan["baseline"]),
+                    plan["text"],
+                    fontname=plan["fontname"],
+                    fontsize=plan["fontsize"],
+                    color=plan["color"],
+                )
+                found = True
                 break
-            if plan is None:
-                continue
-            bounds = pymupdf.Rect(plan["bounds"])
-            bounds.x0 -= 0.5
-            bounds.x1 += 0.5
-            bounds.y0 -= 0.5
-            bounds.y1 += 0.5
-            page.add_redact_annot(bounds, fill=plan["bg_color"], cross_out=False)
-            page.apply_redactions(images=0, graphics=0)
-            _ensure_page_font(page, plan["fontname"], plan.get("font_source"))
-            page.insert_text(
-                (bounds.x0 + 0.5, plan["baseline"]),
-                plan["text"],
-                fontname=plan["fontname"],
-                fontsize=plan["fontsize"],
-                color=plan["color"],
-            )
-            found = True
-            break
+
+            # 2. Fallback: wrapped/longer/multi-span bullet block replacement with vector reflow.
+            block_plan = _locate_pdf_bullet_block(document, page, original, improved)
+            if block_plan is not None:
+                _apply_pdf_block_reflow(document, page_index, block_plan)
+                found = True
+                break
+
+            if err and not failure:
+                failure = err
         if not found:
             msg = failure or (
                 "A suggested PDF bullet could not be located exactly; "
@@ -1650,9 +2113,6 @@ def preflight_pdf(source: bytes, rewrites=(), sample_skills=(), skill_mode: str 
             reason = "Bullet could not be located safely."
             for page in document:
                 plan, err = _locate_pdf_bullet_target(document, page, original, improved, dry_run=True)
-                if err:
-                    reason = err
-                    break
                 if plan is not None:
                     editable = True
                     reason = None
@@ -1662,6 +2122,18 @@ def preflight_pdf(source: bytes, rewrites=(), sample_skills=(), skill_mode: str 
                     if plan.get("tinted"):
                         result["has_tinted_bg"] = True
                     break
+                block_plan = _locate_pdf_bullet_block(document, page, original, improved)
+                if block_plan is not None:
+                    editable = True
+                    reason = None
+                    fallback = bool(block_plan.get("fallback_font"))
+                    if fallback:
+                        result["has_fallback_font"] = True
+                    if block_plan.get("tinted"):
+                        result["has_tinted_bg"] = True
+                    break
+                if err:
+                    reason = err
             result["rewrite_status"].append({
                 "index": i,
                 "editable": editable,
@@ -1680,14 +2152,17 @@ def tailor_pdf(
     strict_bullets: bool = False,
     skill_mode: str = "label",
     placements: dict | None = None,
+    summary_override: str | None = None,
 ) -> tuple[bytes, list[str]]:
     """Tailor a PDF in place and return (pdf_bytes, skipped_bullet_originals)."""
     skills = _selected_skills(skills)
-    if not skills and not rewrites:
+    if not skills and not rewrites and not (summary_override and summary_override.strip()):
         return source, []
 
     document = pymupdf.open(stream=source, filetype="pdf")
     try:
+        if summary_override and summary_override.strip():
+            _apply_pdf_summary_override(document, summary_override)
         skipped = _replace_pdf_bullets(document, rewrites, strict=strict_bullets)
         if not skills:
             return document.tobytes(), skipped
@@ -1843,6 +2318,7 @@ def generate_ats_docx(
     skill_mode: str = "label",
     placements: dict | None = None,
     style_profile: dict | None = None,
+    summary_override: str | None = None,
 ) -> bytes:
     """Build a clean single-column ATS-safe DOCX inheriting the source resume's font & colors."""
     skills = _selected_skills(skills)
@@ -1896,6 +2372,8 @@ def generate_ats_docx(
             run.font.color.rgb = body_rgb
 
     parsed = extract_sections(resume_text)
+    if summary_override and summary_override.strip():
+        parsed["summary"] = summary_override.strip()
     section_order = [
         ("summary", "Summary"),
         ("experience", "Experience"),
@@ -2047,6 +2525,7 @@ def add_skills_to_text(
     rewrites=None,
     skill_mode: str = "label",
     placements: dict | None = None,
+    summary_override: str | None = None,
 ) -> bytes:
     skills = _selected_skills(skills)
     allowed_map = _rewrites_map(rewrites)
@@ -2054,6 +2533,25 @@ def add_skills_to_text(
     newline = "\r\n" if "\r\n" in text else "\n"
     had_trailing_newline = text.endswith(("\n", "\r"))
     lines = [_rewrite_bullet_line(line, allowed_map) for line in text.splitlines()]
+
+    if summary_override and summary_override.strip():
+        new_summary = summary_override.strip()
+        sum_idx = next(
+            (i for i, line in enumerate(lines) if match_top_level_section(line) == "summary"),
+            None,
+        )
+        if sum_idx is not None:
+            sum_end = next(
+                (i for i in range(sum_idx + 1, len(lines)) if match_top_level_section(lines[i]) or _is_section_boundary(lines[i])),
+                len(lines),
+            )
+            lines[sum_idx + 1:sum_end] = [new_summary, ""] if sum_end < len(lines) else [new_summary]
+        else:
+            first_sec = next(
+                (i for i, line in enumerate(lines) if match_top_level_section(line) in ("experience", "projects", "education", "skills")),
+                len(lines),
+            )
+            lines[first_sec:first_sec] = ["Summary", new_summary, ""]
 
     if skills:
         heading_index = next(
