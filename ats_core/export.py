@@ -410,7 +410,7 @@ def _draw_text_safe(page, pos, text: str, fontname: str, fontsize: float, color,
         return
     x, y = float(pos[0]), float(pos[1])
     fobj = font_source.get("font_obj")
-    space_ratio = float(font_source.get("space_ratio") or 0.28)
+    space_ratio = float(font_source.get("space_ratio") or 0.34)
     space_w = space_ratio * fontsize
     for chunk in re.findall(r"\S+|\s+", text):
         if chunk.isspace():
@@ -468,11 +468,11 @@ def _pdf_font_info(document, page, span, sample_text: str = "") -> tuple[str, bo
                 fobj = None
             is_type1 = font_data[:20].startswith(b"%!PS-AdobeFont")
             no_space_glyph = bool(is_type1 and b"/space put" not in font_data)
-            space_ratio = 0.28
+            space_ratio = 0.34
             if fobj is not None:
                 try:
                     adv = float(fobj.glyph_advance(32))
-                    if 0.22 <= adv <= 0.65:
+                    if 0.33 <= adv <= 0.65:
                         space_ratio = adv
                 except Exception:
                     pass
@@ -1579,7 +1579,9 @@ def _apply_pdf_summary_override(document, summary_override: str, design: dict | 
                         if lbox.y0 - prev_box.y1 > max(prev_box.height * 1.9, 26.0):
                             in_summary = False
                             break
-                if (sec and sec != "summary") or _is_section_boundary(ltext):
+                if (sec and sec != "summary") or (
+                    len(ltext.split()) <= 6 and "," not in ltext and _is_section_boundary(ltext)
+                ):
                     in_summary = False
                     break
                 body_lines.append((page_number, line, spans))
@@ -1685,15 +1687,27 @@ def _apply_pdf_summary_override(document, summary_override: str, design: dict | 
         right_lim = w - max(36.0, x0)
         lines = _wrap_words_to_lines(text, right_lim - x0, right_lim - x0, b_font, b_size, font_obj=b_fobj)
         insert_height = h_size + 5.0 + len(lines) * b_lh + 8.0
-        content_bottom = _page_content_bottom(page)
-        if not (_page_is_single_column_below(page, fbox.y0) and content_bottom + insert_height <= h - 14):
-            return
+        col_x0, col_x1, is_two_col = _column_band_for_rect(page, fbox)
+        if is_two_col:
+            x0 = max(fbox.x0, col_x0 + 1.5)
+            right_lim = col_x1 - 7.0
+            lines = _wrap_words_to_lines(text, right_lim - x0, right_lim - x0, b_font, b_size, font_obj=b_fobj)
+            insert_height = h_size + 5.0 + len(lines) * b_lh + 8.0
+            col_bottom = _column_content_bottom(page, col_x0, col_x1)
+            if col_bottom + insert_height > h - 14:
+                return
+        else:
+            content_bottom = _page_content_bottom(page)
+            if not (_page_is_single_column_below(page, fbox.y0) and content_bottom + insert_height <= h - 14):
+                return
 
         src_bytes = document.tobytes()
         orig_links = list(page.get_links())
         new_page = document.new_page(pno=pno, width=w, height=h)
 
         def _paste_band(src_rect: pymupdf.Rect, dst_rect: pymupdf.Rect) -> None:
+            if src_rect.width <= 0.5 or src_rect.height <= 0.5:
+                return
             sdoc = pymupdf.open(stream=src_bytes, filetype="pdf")
             try:
                 sp = sdoc[pno]
@@ -1701,15 +1715,24 @@ def _apply_pdf_summary_override(document, summary_override: str, design: dict | 
                     sp.add_redact_annot(pymupdf.Rect(0, 0, w, src_rect.y0), fill=False, cross_out=False)
                 if src_rect.y1 < h - 0.5:
                     sp.add_redact_annot(pymupdf.Rect(0, src_rect.y1, w, h), fill=False, cross_out=False)
-                if src_rect.y0 > 0.5 or src_rect.y1 < h - 0.5:
+                if src_rect.x0 > 0.5:
+                    sp.add_redact_annot(pymupdf.Rect(0, 0, src_rect.x0, h), fill=False, cross_out=False)
+                if src_rect.x1 < w - 0.5:
+                    sp.add_redact_annot(pymupdf.Rect(src_rect.x1, 0, w, h), fill=False, cross_out=False)
+                if src_rect.y0 > 0.5 or src_rect.y1 < h - 0.5 or src_rect.x0 > 0.5 or src_rect.x1 < w - 0.5:
                     sp.apply_redactions(images=0, graphics=0)
                 new_page.show_pdf_page(dst_rect, sdoc, pno, clip=src_rect)
             finally:
                 sdoc.close()
 
         split_y = max(fbox.y0 - 4.0, 0.0)
+        if is_two_col:
+            if col_x0 > 0.5:
+                _paste_band(pymupdf.Rect(0, 0, col_x0, h), pymupdf.Rect(0, 0, col_x0, h))
+            if col_x1 < w - 0.5:
+                _paste_band(pymupdf.Rect(col_x1, 0, w, h), pymupdf.Rect(col_x1, 0, w, h))
         if split_y > 0.5:
-            _paste_band(pymupdf.Rect(0, 0, w, split_y), pymupdf.Rect(0, 0, w, split_y))
+            _paste_band(pymupdf.Rect(col_x0, 0, col_x1, split_y), pymupdf.Rect(col_x0, 0, col_x1, split_y))
 
         _ensure_page_font(new_page, h_font, h_src)
         _ensure_page_font(new_page, b_font, b_src)
@@ -1723,21 +1746,22 @@ def _apply_pdf_summary_override(document, summary_override: str, design: dict | 
         tail_end = max(split_y, h - insert_height)
         if tail_end > split_y:
             _paste_band(
-                pymupdf.Rect(0, split_y, w, tail_end),
-                pymupdf.Rect(0, split_y + insert_height, w, tail_end + insert_height),
+                pymupdf.Rect(col_x0, split_y, col_x1, tail_end),
+                pymupdf.Rect(col_x0, split_y + insert_height, col_x1, tail_end + insert_height),
             )
         for link in orig_links:
             fr = link.get("from")
             if fr is None:
                 continue
             r = pymupdf.Rect(fr)
-            if r.y0 >= split_y - 1:
-                lc = dict(link)
+            in_col = (not is_two_col) or (r.x1 > col_x0 + 2 and r.x0 < col_x1 - 2)
+            lc = dict(link)
+            if in_col and r.y0 >= split_y - 1:
                 lc["from"] = pymupdf.Rect(r.x0, r.y0 + insert_height, r.x1, r.y1 + insert_height)
-                try:
-                    new_page.insert_link(lc)
-                except Exception:
-                    pass
+            try:
+                new_page.insert_link(lc)
+            except Exception:
+                pass
         document.delete_page(pno + 1)
 
 

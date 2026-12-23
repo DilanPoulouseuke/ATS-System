@@ -119,8 +119,9 @@ SECTION_ALIASES = {
         "relevant projects", "technical projects", "selected projects",
     ],
     "summary": [
-        "summary", "professional summary", "profile", "objective",
-        "about me", "executive summary",
+        "summary", "professional summary", "career summary", "profile",
+        "professional profile", "objective", "career objective", "about me",
+        "about", "executive summary", "overview", "summary of qualifications",
     ],
 }
 REQUIRED_SECTIONS = ["experience", "education", "skills"]

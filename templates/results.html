@@ -785,6 +785,11 @@
         parts.push(rwText);
       }
 
+      var summaryChecked = !!form.querySelector('input[name="apply_ai_summary"]:checked');
+      if (summaryChecked) {
+        parts.push("summary");
+      }
+
       if (!parts.length) {
         selSummary.textContent = "Original resume selected";
         selDetail.textContent = "No edits checked — downloads your file unchanged.";
@@ -792,7 +797,7 @@
         selSummary.textContent = "Selected: " + parts.join(" · ");
         selDetail.textContent = checkedSkills.length
           ? (mode === "append" ? "Skills placed in matching subheadings." : "Skills added on labeled line.")
-          : "Only bullet rewrites will be applied.";
+          : (summaryChecked && !checkedRewrites.length ? "Tailored summary will be applied." : "Selected text edits will be applied.");
       }
     }
 
@@ -825,7 +830,8 @@
     function fetchExactPreview() {
       var selectedSkills = form.querySelectorAll('input[name="add"]:checked').length;
       var checkedRewrites = form.querySelectorAll('input[name="rewrite"]:checked, input[name="ai_rewrite"]:checked').length;
-      if (!selectedSkills && checkedRewrites === 0) {
+      var summaryChecked = !!form.querySelector('input[name="apply_ai_summary"]:checked');
+      if (!selectedSkills && checkedRewrites === 0 && !summaryChecked) {
         setProjectedText("");
         return;
       }
