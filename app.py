@@ -40,7 +40,7 @@ from ats_core.export import (
     preflight_pdf,
     tailor_pdf,
 )
-from ats_core.extract import ALLOWED_EXTENSIONS, contact_info, extract_text, inspect_layout
+from ats_core.extract import ALLOWED_EXTENSIONS, contact_info, extract_links, extract_text, inspect_layout
 from ats_core.scoring import extract_sections, highlight_jd, score
 from ats_core.skills import AVAILABLE_PACKS, PACKS, parse_custom_skills
 from ats_core.structure import parse_resume_structure, plan_skill_placements
@@ -224,7 +224,7 @@ def _save_analysis(
     previous_token: str | None = None,
 ):
     custom_list = parse_custom_skills(custom_skills_raw)
-    contact = contact_info(resume_text)
+    contact = contact_info(resume_text, extra_links=extract_links(source_bytes, ext))
     writing = analyze_writing(resume_text)
     result = score(
         resume_text,
@@ -597,7 +597,7 @@ def preview_score(token):
         summary_override=summary_override,
     )
     tailored_text = tailored_bytes.decode("utf-8", errors="replace")
-    contact = contact_info(tailored_text)
+    contact = contact_info(tailored_text, extra_links=d.get("contact", {}).get("links"))
     writing = analyze_writing(tailored_text)
     updated = score(
         tailored_text,

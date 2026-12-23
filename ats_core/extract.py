@@ -112,9 +112,55 @@ def inspect_layout(path: str, ext: str) -> dict:
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{2,4}\)?[\s.-]?)?\d{3,4}[\s.-]?\d{3,4}(?!\d)")
 LINK_RE = re.compile(r"(?:https?://)?(?:www\.)?(?:linkedin\.com/in/|github\.com/|gitlab\.com/)[\w\-./]+", re.I)
+_PROFILE_LABEL_RE = re.compile(r"\b(linkedin|github|gitlab)\b", re.I)
 
 
-def contact_info(text: str) -> dict:
+def extract_links(source_bytes: bytes, ext: str) -> list[str]:
+    """Extract embedded hyperlink URLs (PDF link annotations & DOCX hyperlink relationships)."""
+    if not source_bytes:
+        return []
+    ext = (ext or "").lower()
+    raw_urls: list[str] = []
+    if ext == ".pdf":
+        try:
+            doc = pymupdf.open(stream=source_bytes, filetype="pdf")
+            try:
+                for page in doc:
+                    for link in page.get_links():
+                        uri = (link.get("uri") or "").strip()
+                        if uri and LINK_RE.search(uri):
+                            raw_urls.append(uri)
+            finally:
+                doc.close()
+        except Exception:
+            return []
+    elif ext == ".docx":
+        try:
+            import io
+            d = docx.Document(io.BytesIO(source_bytes))
+            parts = [d.part]
+            for sec in d.sections:
+                parts.extend([sec.header.part, sec.footer.part])
+            for part in parts:
+                for rel in part.rels.values():
+                    if getattr(rel, "is_external", False) and "hyperlink" in (getattr(rel, "reltype", "") or "").lower():
+                        target = (getattr(rel, "target_ref", "") or "").strip()
+                        if target and LINK_RE.search(target):
+                            raw_urls.append(target)
+        except Exception:
+            return []
+
+    seen: list[str] = []
+    for url in raw_urls:
+        clean = url.rstrip(".,;")
+        if clean.lower() not in {x.lower() for x in seen}:
+            seen.append(clean)
+        if len(seen) >= 4:
+            break
+    return seen
+
+
+def contact_info(text: str, extra_links=None) -> dict:
     head = text[:1000]
     phones = [m.group().strip() for m in PHONE_RE.finditer(head)
               if 9 <= len(re.sub(r"\D", "", m.group())) <= 14]
@@ -127,12 +173,23 @@ def contact_info(text: str) -> dict:
                  if 2 <= len(l.split()) <= 4 and not re.search(r"[\d@:/]", l)
                  and all(w[:1].isalpha() for w in l.split())), None)
     seen_links = []
-    for m in LINK_RE.finditer(text):
-        url = m.group().rstrip(".,;")
+    for raw in list(extra_links or ()) + [m.group() for m in LINK_RE.finditer(text)]:
+        url = (raw or "").strip().rstrip(".,;")
+        if not url:
+            continue
         if url.lower() not in {x.lower() for x in seen_links}:
             seen_links.append(url)
         if len(seen_links) >= 4:
             break
+    # Fallback: detect clickable-style labels ("LinkedIn | GitHub") in the top header lines.
+    if not seen_links:
+        header_text = "\n".join(lines)
+        for m in _PROFILE_LABEL_RE.finditer(header_text):
+            label = m.group(1)
+            if label.lower() not in {x.lower() for x in seen_links}:
+                seen_links.append(label)
+            if len(seen_links) >= 4:
+                break
     return {
         "name": name,
         "email": emails[0] if emails else None,

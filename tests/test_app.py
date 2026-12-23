@@ -83,6 +83,45 @@ def test_contact():
     assert c["phone"] and c["links"]
 
 
+def test_contact_detects_pdf_hyperlinks_and_header_labels():
+    from ats_core.extract import extract_links
+    from ats_core.suggestions import build_tips
+
+    pdf = pymupdf.open()
+    pg = pdf.new_page()
+    pg.insert_text((40, 60), "Dilan P", fontsize=14, fontname="tibo")
+    pg.insert_text((40, 78), "+91 8778954671 | dilan@example.com | LinkedIn | GitHub", fontsize=10, fontname="tiro")
+    pg.insert_link({"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(200, 68, 250, 82), "uri": "https://linkedin.com/in/dilanp"})
+    pg.insert_link({"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(260, 68, 300, 82), "uri": "https://github.com/dilanp"})
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    links = extract_links(pdf_bytes, ".pdf")
+    assert "https://linkedin.com/in/dilanp" in links
+    assert "https://github.com/dilanp" in links
+
+    plain_header = "Dilan P\n+91 8778954671 | dilan@example.com | LinkedIn | GitHub\nSummary\nAnalyst."
+    c = contact_info(plain_header, extra_links=links)
+    assert len(c["links"]) == 2
+    tips = build_tips(
+        {
+            "hard_missing": [],
+            "soft_missing": [],
+            "hard_skills_only": [],
+            "kw_missing": [],
+            "sections": {"experience": True, "education": True, "skills": True, "summary": True},
+            "words": 400,
+        },
+        c,
+        {"metric_pct": 80, "strong_pct": 80, "pronouns": 0, "rewrites": [], "no_metric_examples": []},
+    )
+    assert not any("LinkedIn or GitHub" in t for t in tips)
+
+    # Even without embedded annotations, plain header labels "LinkedIn | GitHub" are recognized.
+    c_label = contact_info(plain_header)
+    assert "LinkedIn" in c_label["links"] and "GitHub" in c_label["links"]
+
+
 def test_rewrite():
     assert rewrite_bullet("Responsible for developing APIs") == "Developed APIs"
     assert rewrite_bullet("Worked on Docker deployments") == "Built Docker deployments"
