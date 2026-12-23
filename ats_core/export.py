@@ -294,12 +294,15 @@ def _index_system_fonts() -> list[tuple[str, str, bool, bool]]:
             name_low = p.stem.lower()
             alnum = re.sub(r"[^a-z0-9]", "", name_low)
             is_bold = bool(
-                any(h in name_low for h in ("bold", "bd", "heavy", "black", "semibold", "demibold"))
+                any(h in name_low for h in ("bold", "heavy", "black", "semibold", "demibold"))
                 and not name_low.endswith("bask")
             )
             # Handle common Windows short suffixes like arialbd, calibrib, timesbd, georgiaz.
-            if not is_bold and alnum.endswith(("bd", "bi", "b", "z")) and len(alnum) >= 5:
-                if alnum.endswith(("bd", "bi", "z")) or alnum in ("calibrib", "georgia b", "timesbd", "courbd", "verdanab", "tahomabd", "trebucbd", "segoeuib", "consolab"):
+            if not is_bold and len(alnum) >= 5:
+                if alnum.endswith(("bd", "bi", "z")) or alnum in (
+                    "calibrib", "georgiab", "timesbd", "courbd", "verdanab",
+                    "tahomabd", "trebucbd", "segoeuib", "consolab", "garab", "palab",
+                ):
                     is_bold = True
             is_italic = bool(
                 any(h in name_low for h in ("italic", "oblique", "slant"))
@@ -344,6 +347,11 @@ def _find_system_font(source_name: str, is_bold: bool, is_italic: bool, sample_t
         if not (exact_match or alias_match):
             continue
         score = 10 if exact_match else 5
+        pl = Path(path).stem.lower()
+        if "regular" in pl or "normal" in pl:
+            score += 2
+        if any(tok in pl for tok in ("light", "thin", "hairline", "condensed", "narrow", "compressed", "display", "mono")):
+            score -= 3
         ranked.append((score, path))
     ranked.sort(key=lambda kv: -kv[0])
     for _, path in ranked[:6]:
@@ -354,6 +362,17 @@ def _find_system_font(source_name: str, is_bold: bool, is_italic: bool, sample_t
         except Exception:
             continue
     return None
+
+
+def _ascii_punct_fallback(text: str) -> str:
+    return (
+        (text or "")
+        .replace("\u00a0", " ")
+        .replace("\u2018", "'").replace("\u2019", "'")
+        .replace("\u201c", '"').replace("\u201d", '"')
+        .replace("\u2013", "-").replace("\u2014", "-")
+        .replace("\u2026", "...")
+    )
 
 
 def _font_supports_text(font_data: bytes, sample_text: str) -> bool:
@@ -368,16 +387,30 @@ def _font_supports_text(font_data: bytes, sample_text: str) -> bool:
     return all(ch.isspace() or font.has_glyph(ord(ch)) > 0 for ch in sample_text)
 
 
+def _sanitize_text_for_font(text: str, font_obj, font_source: dict | None = None) -> str:
+    """Replace curly quotes/dashes with ASCII ONLY when the chosen font lacks those glyphs."""
+    if not text or font_obj is None:
+        return text
+    if all(ch.isspace() or font_obj.has_glyph(ord(ch)) > 0 for ch in text):
+        return text
+    sanitized = _ascii_punct_fallback(text)
+    if all(ch.isspace() or font_obj.has_glyph(ord(ch)) > 0 for ch in sanitized):
+        return sanitized
+    return text
+
+
 def _draw_text_safe(page, pos, text: str, fontname: str, fontsize: float, color, font_source: dict | None = None) -> None:
     """Draw text preserving embedded fonts even when a subsetted Type1 font omits /space."""
     if not text:
         return
+    if font_source and font_source.get("font_obj") is not None:
+        text = _sanitize_text_for_font(text, font_source.get("font_obj"), font_source)
     if not (font_source and font_source.get("no_space_glyph")):
         page.insert_text(pos, text, fontname=fontname, fontsize=fontsize, color=color)
         return
     x, y = float(pos[0]), float(pos[1])
     fobj = font_source.get("font_obj")
-    space_ratio = float(font_source.get("space_ratio") or 0.34)
+    space_ratio = float(font_source.get("space_ratio") or 0.28)
     space_w = space_ratio * fontsize
     for chunk in re.findall(r"\S+|\s+", text):
         if chunk.isspace():
@@ -426,7 +459,8 @@ def _pdf_font_info(document, page, span, sample_text: str = "") -> tuple[str, bo
             continue
         matched_base = base_name
         font_data = document.extract_font(xref)[3]
-        if font_data and _font_supports_text(font_data, sample_text):
+        sanitized_sample = _ascii_punct_fallback(sample_text) if sample_text else ""
+        if font_data and (_font_supports_text(font_data, sample_text) or _font_supports_text(font_data, sanitized_sample)):
             fontname = f"resume_font_{xref}"
             try:
                 fobj = pymupdf.Font(fontbuffer=font_data)
@@ -434,11 +468,11 @@ def _pdf_font_info(document, page, span, sample_text: str = "") -> tuple[str, bo
                 fobj = None
             is_type1 = font_data[:20].startswith(b"%!PS-AdobeFont")
             no_space_glyph = bool(is_type1 and b"/space put" not in font_data)
-            space_ratio = 0.34
+            space_ratio = 0.28
             if fobj is not None:
                 try:
                     adv = float(fobj.glyph_advance(32))
-                    if 0.33 <= adv <= 0.65:
+                    if 0.22 <= adv <= 0.65:
                         space_ratio = adv
                 except Exception:
                     pass
@@ -631,8 +665,13 @@ def _sample_background_color(page, rect):
     for drawing in reversed(drawings):
         fill = drawing.get("fill")
         drect = drawing.get("rect")
-        if fill and len(fill) == 3 and drect and pymupdf.Rect(drect).contains(center):
-            return tuple(float(c) for c in fill)
+        if fill and len(fill) == 3 and drect:
+            dr = pymupdf.Rect(drect)
+            # Ignore thin divider rules/lines so redaction never samples a dark border stroke as page background.
+            if dr.height < 4.0 or dr.width < 10.0:
+                continue
+            if dr.contains(center):
+                return tuple(float(c) for c in fill)
     return (1, 1, 1)
 
 
@@ -703,11 +742,13 @@ def _wrap_tokens_to_lines(tokens: list[str], first_max_width: float, cont_max_wi
 
 
 def _detect_column_divider_x(page) -> float | None:
-    """Detect the x-coordinate dividing a two-column PDF page (vector line or text gutter)."""
+    """Detect the x-coordinate dividing a two-column PDF page (vector line, sidebar fill, or text gutter)."""
     w, h = page.rect.width, page.rect.height
     # 1. Prefer an explicit tall thin vertical divider line/rect between columns.
     best_line = None
     best_height = 0.0
+    best_sidebar = None
+    best_sidebar_h = 0.0
     try:
         for dr in page.get_drawings():
             r = dr.get("rect")
@@ -716,14 +757,25 @@ def _detect_column_divider_x(page) -> float | None:
             rx0, ry0, rx1, ry1 = float(r.x0), float(r.y0), float(r.x1), float(r.y1)
             rw, rh = rx1 - rx0, ry1 - ry0
             cx = (rx0 + rx1) / 2.0
-            if rw <= 4.0 and rh >= h * 0.22 and (w * 0.22 <= cx <= w * 0.62):
+            if rw <= 4.0 and rh >= h * 0.22 and (w * 0.22 <= cx <= w * 0.65):
                 if rh > best_height:
                     best_height = rh
                     best_line = cx
+            # Detect colored sidebar panel (common in Canva/Word/Overleaf two-column resumes).
+            fill = dr.get("fill")
+            if fill and len(fill) == 3 and _is_tinted(fill) and rh >= h * 0.45 and (w * 0.20 <= rw <= w * 0.46):
+                if rx0 <= w * 0.08 and rh > best_sidebar_h:
+                    best_sidebar_h = rh
+                    best_sidebar = rx1
+                elif rx1 >= w * 0.92 and rh > best_sidebar_h:
+                    best_sidebar_h = rh
+                    best_sidebar = rx0
     except Exception:
         pass
     if best_line is not None:
         return best_line
+    if best_sidebar is not None:
+        return best_sidebar
 
     # 2. Fall back to text-block gutter geometry (handles borderless 2-column resumes).
     left_blocks, right_blocks = [], []
@@ -764,6 +816,40 @@ def _column_band_for_rect(page, rect: pymupdf.Rect) -> tuple[float, float, bool]
     if rect.x0 < divider_x and (rect.x1 <= divider_x + 28.0 or rect.width < w * 0.58):
         return 0.0, divider_x - 1.5, True
     return 0.0, w, False
+
+
+def _line_belongs_to_column(box: pymupdf.Rect, col_x0: float, col_x1: float, is_two_col: bool, divider_x: float | None = None) -> bool:
+    """Return True when a visual line bbox lies strictly inside [col_x0, col_x1]."""
+    if not is_two_col:
+        return True
+    cx = (box.x0 + box.x1) / 2.0
+    if divider_x is not None:
+        # Reject full-width headers/lines that clearly cross the divider.
+        if box.x0 < divider_x - 10.0 and box.x1 > divider_x + 10.0:
+            return False
+        if col_x0 >= divider_x - 2.0:
+            return box.x0 >= divider_x - 6.0 and cx > divider_x
+        if col_x1 <= divider_x + 2.0:
+            return box.x1 <= divider_x + 12.0 and cx < divider_x
+    return cx >= col_x0 and cx <= col_x1
+
+
+def _find_horizontal_rule_y_between(page, y_top: float, y_bot: float, x0: float, x1: float) -> float | None:
+    """Return the lowest thin horizontal rule y coordinate between y_top and y_bot overlapping [x0, x1]."""
+    best_y = None
+    try:
+        for dr in page.get_drawings():
+            r = dr.get("rect")
+            if r is None:
+                continue
+            rx0, ry0, rx1, ry1 = float(r.x0), float(r.y0), float(r.x1), float(r.y1)
+            if (ry1 - ry0) <= 3.0 and (rx1 - rx0) >= 20.0:
+                if y_top <= ry0 and ry1 <= y_bot and rx1 > x0 + 6.0 and rx0 < x1 - 6.0:
+                    if best_y is None or ry1 > best_y:
+                        best_y = ry1
+    except Exception:
+        pass
+    return best_y
 
 
 def _column_content_bottom(page, col_x0: float, col_x1: float) -> float:
@@ -849,17 +935,20 @@ def add_skills_to_docx(
                 (i for i in range(sum_idx + 1, len(paragraphs)) if match_top_level_section(paragraphs[i].text) or _is_section_boundary(paragraphs[i].text)),
                 len(paragraphs),
             )
-            body_paras = [p for p in paragraphs[sum_idx + 1:sum_end] if p.text.strip()]
+            body_paras = [
+                p for p in paragraphs[sum_idx + 1:sum_end]
+                if p.text.strip() and p._p.getparent() == paragraphs[sum_idx]._p.getparent()
+            ]
             if body_paras:
                 first_p = body_paras[0]
                 ref_run = _pick_docx_run([r for r in first_p.runs if r.text], prefer_bold=False)
                 for r in list(first_p.runs):
-                    r.text = ""
-                if first_p.runs:
-                    first_p.runs[0].text = new_summary
-                else:
-                    nr = first_p.add_run(new_summary)
-                    _copy_run_properties(nr, ref_run)
+                    first_p._p.remove(r._r)
+                nr = first_p.add_run(new_summary)
+                _copy_run_properties(nr, ref_run)
+                if ref_run is not None:
+                    nr.bold = bool(ref_run.bold)
+                    nr.italic = bool(ref_run.italic)
                 for extra_p in body_paras[1:]:
                     extra_p._p.getparent().remove(extra_p._p)
             else:
@@ -874,14 +963,23 @@ def add_skills_to_docx(
             )
             if first_sec is not None:
                 anchor = paragraphs[first_sec]
+                h_ref = _pick_docx_run([r for r in anchor.runs if r.text], prefer_bold=True) or _pick_docx_run([r for r in anchor.runs if r.text], prefer_bold=False)
+                b_ref = next(
+                    (_pick_docx_run([r for r in p.runs if r.text], prefer_bold=False) for p in paragraphs[first_sec + 1:] if p.text.strip() and _pick_docx_run([r for r in p.runs if r.text], prefer_bold=False) is not None),
+                    None,
+                )
                 h_el = OxmlElement("w:p")
                 s_el = OxmlElement("w:p")
                 anchor._p.addprevious(h_el)
                 anchor._p.addprevious(s_el)
                 hp = DocxParagraph(h_el, anchor._parent)
-                hp.add_run("Summary").bold = True
+                h_run = hp.add_run("Summary")
+                _copy_run_properties(h_run, h_ref)
+                h_run.bold = True
                 sp = DocxParagraph(s_el, anchor._parent)
-                sp.add_run(new_summary)
+                s_run = sp.add_run(new_summary)
+                _copy_run_properties(s_run, b_ref)
+                s_run.bold = False
                 paragraphs = [DocxParagraph(element, doc) for element in doc._element.body.iter(qn("w:p"))]
 
     for paragraph in paragraphs:
@@ -1134,13 +1232,14 @@ def _wrap_words_to_lines(
 
 def _locate_pdf_bullet_block(document, page, original: str, improved: str, design: dict | None = None):
     """Locate a single-line OR wrapped multi-line/multi-span PDF bullet block for reflow replacement."""
+    divider_x = _detect_column_divider_x(page)
     page_lines = [
         (page.number, line, line.get("spans", []))
         for block in page.get_text("dict")["blocks"]
         for line in block.get("lines", [])
         if _normalize_text("".join(s.get("text", "") for s in line.get("spans", []))).strip()
     ]
-    page_lines = _merge_pdf_visual_lines(page_lines)
+    page_lines = _merge_pdf_visual_lines(page_lines, divider_by_page={page.number: divider_x})
     if not page_lines:
         return None
 
@@ -1162,6 +1261,7 @@ def _locate_pdf_bullet_block(document, page, original: str, improved: str, desig
         if not (norm_orig in stripped_low or stripped_low.startswith(anchor_3) or (len(anchor_2) >= 10 and stripped_low.startswith(anchor_2))):
             continue
         fbox = pymupdf.Rect(line["bbox"])
+        b_col_x0, b_col_x1, b_is_two_col = _column_band_for_rect(page, fbox)
         reg_cand = _pick_regular_span(spans)
         fs_cand = float(reg_cand.get("size", 9.5))
         lh_cand = max(fs_cand * 1.22, fbox.height)
@@ -1172,6 +1272,8 @@ def _locate_pdf_bullet_block(document, page, original: str, improved: str, desig
             if len(cnorm) >= len(norm_orig) + 4 and norm_orig in cnorm:
                 break
             nbox = pymupdf.Rect(nline["bbox"])
+            if not _line_belongs_to_column(nbox, b_col_x0, b_col_x1, b_is_two_col, divider_x):
+                continue
             nraw = _normalize_pdf_text("".join(s.get("text", "") for s in nspans)).strip()
             if not nraw or (nbox.y0 - cbox.y1 > max(lh_cand * 0.65, 6.0)):
                 break
@@ -1241,6 +1343,10 @@ def _locate_pdf_bullet_block(document, page, original: str, improved: str, desig
 
     new_text = (bullet_prefix + improved.strip()) if bullet_prefix else improved.strip()
     fontname, used_fallback, font_obj, font_source = _pdf_font_info(document, page, reg_span, sample_text=new_text)
+    new_text = _sanitize_text_for_font(new_text, font_obj, font_source)
+    cont_x0 = pymupdf.Rect(block_lines[1][0]["bbox"]).x0 if len(block_lines) > 1 else first_box.x0
+    if bullet_prefix and len(block_lines) == 1:
+        cont_x0 = first_box.x0 + _measure_text(bullet_prefix, fontname, fontsize, font_obj)
     bg_color = _sample_background_color(page, union_rect)
     return {
         "mode": "block_reflow",
@@ -1294,14 +1400,17 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
         return
 
     pad_rect = pymupdf.Rect(
-        max(rect.x0 - 0.8, col_x0 + 0.2),
-        max(rect.y0 - 0.6, 0.0),
-        min(rect.x1 + 0.8, col_x1 - 0.2),
-        min(rect.y1 + 0.8, h),
+        max(rect.x0 - 0.6, col_x0 + 1.0 if is_two_col else 0.0),
+        max(rect.y0 - 0.5, 0.0),
+        min(rect.x1 + 0.6, col_x1 - 1.0 if is_two_col else w),
+        min(rect.y1 + 0.6, h),
     )
+    if plan.get("min_redact_y0") is not None:
+        pad_rect.y0 = max(pad_rect.y0, float(plan["min_redact_y0"]))
+    drawn_bottom = first_baseline + (len(lines) - 1) * line_height + fontsize * 0.28
     needed_height = len(lines) * line_height
     old_height = max(pad_rect.height, line_height)
-    extra_needed = needed_height - old_height
+    extra_needed = max(needed_height - old_height, drawn_bottom - pad_rect.y1)
 
     # Case A: fits inside existing block height — clean in-place redact + redraw strictly inside column.
     if extra_needed <= 2.5:
@@ -1317,7 +1426,7 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
 
     # Case B: taller than original — shift ONLY this column's lower content downward.
     # On two-column pages, the vertical divider and opposite column stay 100% untouched!
-    shift_pt = extra_needed + 1.5
+    shift_pt = max(extra_needed + 2.0, drawn_bottom - pad_rect.y1 + 2.5)
     col_bottom = _column_content_bottom(page, col_x0, col_x1) if is_two_col else _page_content_bottom(page)
     can_shift = (col_bottom + shift_pt <= h - 14) and (is_two_col or _page_is_single_column_below(page, pad_rect.y1))
     if can_shift:
@@ -1424,28 +1533,52 @@ def _apply_pdf_summary_override(document, summary_override: str, design: dict | 
         return
 
     summary_heading = None
+    summary_col = None  # (col_x0, col_x1, is_two_col, divider_x)
     first_section = None
     body_lines = []
     in_summary = False
 
     for page_number, page in enumerate(document):
+        divider_x = _detect_column_divider_x(page)
         page_lines = [
             (page_number, line, line.get("spans", []))
             for block in page.get_text("dict")["blocks"]
             for line in block.get("lines", [])
             if _normalize_text("".join(s.get("text", "") for s in line.get("spans", []))).strip()
         ]
-        page_lines = _merge_pdf_visual_lines(page_lines)
+        page_lines = _merge_pdf_visual_lines(page_lines, divider_by_page={page_number: divider_x})
         for _, line, spans in page_lines:
+            lbox = pymupdf.Rect(line["bbox"])
             ltext = _normalize_text("".join(s.get("text", "") for s in spans)).strip()
             sec = match_top_level_section(ltext)
             if first_section is None and sec in ("experience", "projects", "education", "skills"):
                 first_section = (page_number, line, spans)
             if sec == "summary" and summary_heading is None:
                 summary_heading = (page_number, line, spans)
+                sc_x0, sc_x1, sc_two = _column_band_for_rect(page, lbox)
+                summary_col = (sc_x0, sc_x1, sc_two, divider_x)
                 in_summary = True
                 continue
-            if in_summary:
+            if in_summary and summary_heading is not None:
+                hpno, hline, _ = summary_heading
+                hbox = pymupdf.Rect(hline["bbox"])
+                sc_x0, sc_x1, sc_two, sdiv = summary_col
+                # Stay strictly inside the Summary heading's own column on two-column resumes!
+                if page_number == hpno:
+                    if not _line_belongs_to_column(lbox, sc_x0, sc_x1, sc_two, sdiv):
+                        continue
+                    # Never pull lines positioned above the Summary heading (e.g. Contact rows in a sidebar).
+                    if lbox.y0 < hbox.y1 - 4.0:
+                        continue
+                    # Even without a detected divider, ignore lines clearly offset in another column.
+                    if not sc_two and (lbox.x1 < hbox.x0 - 12.0 or lbox.x0 > hbox.x1 + 140.0):
+                        continue
+                    # Stop if there is a large vertical gap after we've already collected body lines.
+                    if body_lines and body_lines[-1][0] == page_number:
+                        prev_box = pymupdf.Rect(body_lines[-1][1]["bbox"])
+                        if lbox.y0 - prev_box.y1 > max(prev_box.height * 1.9, 26.0):
+                            in_summary = False
+                            break
                 if (sec and sec != "summary") or _is_section_boundary(ltext):
                     in_summary = False
                     break
@@ -1454,40 +1587,73 @@ def _apply_pdf_summary_override(document, summary_override: str, design: dict | 
             break
 
     if summary_heading and body_lines:
+        hpno, hline, _ = summary_heading
+        hbox = pymupdf.Rect(hline["bbox"])
         pno = body_lines[0][0]
-        first_box = pymupdf.Rect(body_lines[0][1]["bbox"])
+        same_page_body = [(bpno, bline, bsps) for bpno, bline, bsps in body_lines if bpno == pno]
+        first_box = pymupdf.Rect(same_page_body[0][1]["bbox"])
         union = pymupdf.Rect(first_box)
-        for bpno, bline, _ in body_lines[1:]:
-            if bpno != pno:
-                break
+        for _, bline, _ in same_page_body[1:]:
             union |= pymupdf.Rect(bline["bbox"])
         page = document[pno]
-        all_sum_spans = [sp for _, _, sps in body_lines for sp in sps]
+        divider_x = _detect_column_divider_x(page)
+        col_x0, col_x1, is_two_col = (
+            summary_col[:3] if (summary_col and pno == hpno) else _column_band_for_rect(page, hbox if pno == hpno else union)
+        )
+        # Re-clamp union strictly inside the Summary's column so Contact & vertical divider are never touched!
+        if is_two_col:
+            union.x0 = max(union.x0, col_x0 + 1.0)
+            union.x1 = min(union.x1, col_x1 - 1.0)
+        all_sum_spans = [sp for _, _, sps in same_page_body for sp in sps]
         non_bold_sum = [sp for sp in all_sum_spans if _span_has_text(sp) and not _span_is_bold(sp)]
         if non_bold_sum:
             reg_span = non_bold_sum[0]
         elif design and design.get("body_span"):
             reg_span = dict(design["body_span"])
-            reg_span["origin"] = body_lines[0][2][0].get("origin", (first_box.x0, first_box.y1 - 2))
+            reg_span["origin"] = same_page_body[0][2][0].get("origin", (first_box.x0, first_box.y1 - 2))
         else:
-            reg_span = _pick_regular_span(body_lines[0][2])
+            reg_span = _pick_regular_span(same_page_body[0][2])
         fontsize = float(reg_span.get("size", 9.5))
-        lh = max(fontsize * 1.24, first_box.height)
+        # Match the resume's own measured line pitch when the existing summary spans 2+ lines.
+        baselines = []
+        for _, bline, bsps in same_page_body:
+            fa = next((sp for sp in bsps if _span_has_text(sp)), None) or (bsps[0] if bsps else None)
+            if fa and fa.get("origin"):
+                baselines.append(float(fa["origin"][1]))
+        measured_dys = [b2 - b1 for b1, b2 in zip(baselines, baselines[1:]) if fontsize * 0.9 <= (b2 - b1) <= fontsize * 2.1]
+        if measured_dys:
+            measured_dys.sort()
+            lh = max(min(measured_dys[len(measured_dys) // 2], fontsize * 1.55), fontsize * 1.12)
+        else:
+            lh = max(fontsize * 1.24, first_box.height)
+
         fontname, used_fb, fobj, fsrc = _pdf_font_info(document, page, reg_span, sample_text=text)
+        text = _sanitize_text_for_font(text, fobj, fsrc)
         bg = _sample_background_color(page, union)
-        col_x0, col_x1, is_two_col = _column_band_for_rect(page, union)
+        start_x = max(first_box.x0, col_x0 + 1.5) if is_two_col else first_box.x0
         right_lim = (col_x1 - 7.0) if is_two_col else (page.rect.width - max(36.0, first_box.x0))
-        first_sum_alnum = next((sp for sp in body_lines[0][2] if _span_has_text(sp)), None) or body_lines[0][2][0]
-        sum_baseline = float(first_sum_alnum.get("origin", (first_box.x0, first_box.y1 - 2))[1])
+        if divider_x is not None and not is_two_col:
+            # Guard in case a full-width summary starts near the left edge above a divider.
+            if union.y1 <= hbox.y1 + 2.0:
+                right_lim = page.rect.width - max(36.0, first_box.x0)
+        first_sum_alnum = next((sp for sp in same_page_body[0][2] if _span_has_text(sp)), None) or same_page_body[0][2][0]
+        sum_baseline = float(first_sum_alnum.get("origin", (start_x, first_box.y1 - 2))[1])
+        # Never let the redaction fill paint over a horizontal rule separating the Summary heading from its body.
+        min_redact_y0 = None
+        if pno == hpno:
+            hrule_y = _find_horizontal_rule_y_between(page, hbox.y0, first_box.y0 + 3.0, col_x0 if is_two_col else hbox.x0, col_x1 if is_two_col else page.rect.width)
+            if hrule_y is not None:
+                min_redact_y0 = hrule_y + 1.2
         plan = {
             "block_rect": union,
             "col_x0": col_x0,
             "col_x1": col_x1,
             "is_two_col": is_two_col,
-            "first_x0": first_box.x0,
-            "cont_x0": first_box.x0,
+            "first_x0": start_x,
+            "cont_x0": start_x,
             "right_limit": right_lim,
             "first_baseline": sum_baseline,
+            "min_redact_y0": min_redact_y0,
             "new_text": text,
             "fontname": fontname,
             "font_obj": fobj,
@@ -1625,13 +1791,14 @@ def _replace_pdf_bullets(document, rewrites, strict: bool = False, design: dict 
     return skipped
 
 
-def _merge_pdf_visual_lines(raw_lines):
+def _merge_pdf_visual_lines(raw_lines, divider_by_page: dict[int, float | None] | None = None):
     """Merge PDF line fragments that share the same visual baseline within a single column.
 
     LaTeX/Word PDFs often split one line (e.g. 'Data Analytics: SQL ' | 'Pandas, Tableau.')
     into separate line dicts when kerning, bolding, or font changes occur. Merging fragments
-    with small horizontal gaps (while keeping wide 2-column gutters separate) restores the
-    true visual line so placement, column width, and wrapping match what the reader sees.
+    with small horizontal gaps (while NEVER crossing a detected 2-column divider or wide
+    gutter) restores the true visual line so placement, column width, and wrapping match
+    what the reader sees.
     """
     if len(raw_lines) <= 1:
         return raw_lines
@@ -1641,6 +1808,8 @@ def _merge_pdf_visual_lines(raw_lines):
 
     merged_all = []
     for page_number, entries in by_page.items():
+        divider_x = divider_by_page.get(page_number) if divider_by_page else None
+
         # Sort top-to-bottom by baseline, then left-to-right by x0.
         def _baseline(e):
             _, line, spans = e
@@ -1666,8 +1835,13 @@ def _merge_pdf_visual_lines(raw_lines):
                 nxt_box = pymupdf.Rect(nxt_line["bbox"])
                 fs = float(cur_spans[-1].get("size", 10)) if cur_spans else 10.0
                 gap = nxt_box.x0 - cur_box.x1
-                # Merge same-line fragments (small gap); keep wide 2-column gutters separate.
-                if gap <= max(fs * 3.5, 42.0):
+                crosses_divider = (
+                    divider_x is not None
+                    and cur_box.x1 <= divider_x + 4.0
+                    and nxt_box.x0 >= divider_x - 4.0
+                )
+                # Merge same-line fragments (small gap); NEVER cross a 2-column divider or wide gutter.
+                if (not crosses_divider) and gap <= max(fs * 2.2, 24.0):
                     cur_box |= nxt_box
                     cur_spans.extend(nxt_spans)
                 else:
@@ -1719,11 +1893,13 @@ def _collect_pdf_skills_section(document):
     """Return (skill_heading, section_lines, next_heading) for the PDF Skills section."""
     raw_lines = []
     skill_heading = None
+    skill_col = None  # (col_x0, col_x1, is_two_col, divider_x)
     skill_heading_style = None
     seen_body_size = None
     next_heading = None
     active = False
     for page_number, page in enumerate(document):
+        divider_x = _detect_column_divider_x(page)
         # Collect all text lines on the page and sort visually so fragments stay in order.
         page_lines = [
             (page_number, line, line.get("spans", []))
@@ -1731,21 +1907,33 @@ def _collect_pdf_skills_section(document):
             for line in block.get("lines", [])
             if _normalize_text("".join(span["text"] for span in line.get("spans", []))).strip()
         ]
-        page_lines = _merge_pdf_visual_lines(page_lines)
+        page_lines = _merge_pdf_visual_lines(page_lines, divider_by_page={page_number: divider_x})
         for _, line, spans in page_lines:
+            lbox = pymupdf.Rect(line["bbox"])
             text = _normalize_text("".join(span["text"] for span in spans)).strip()
             if not text:
                 continue
             matched_sec = match_top_level_section(text)
             if matched_sec == "skills":
                 if active:
+                    hpno, _ = skill_heading
+                    if page_number == hpno and skill_col and not _line_belongs_to_column(lbox, *skill_col):
+                        continue
                     raw_lines.append((page_number, line, spans))
                 else:
                     skill_heading = (page_number, line)
+                    sc_x0, sc_x1, sc_two = _column_band_for_rect(page, lbox)
+                    skill_col = (sc_x0, sc_x1, sc_two, divider_x)
                     skill_heading_style = _pdf_heading_style(spans)
                     active = True
                 continue
             if active:
+                hpno, hline = skill_heading
+                if page_number == hpno and skill_col:
+                    if not _line_belongs_to_column(lbox, *skill_col):
+                        continue
+                    if lbox.y0 < pymupdf.Rect(hline["bbox"]).y1 - 3.0:
+                        continue
                 if (
                     (matched_sec and matched_sec != "skills")
                     or _is_section_boundary(text)
@@ -1798,12 +1986,13 @@ def parse_pdf_resume_structure(source: bytes) -> dict | None:
             next_sec = match_top_level_section(next_text)
             if next_text and next_sec not in ("education", "experience", "projects", "summary"):
                 # Scan inline protected rows (e.g., Languages:, Certifications:) until a real major section.
+                ndiv = _detect_column_divider_x(document[npno])
                 page_lines = _merge_pdf_visual_lines([
                     (npno, line, line.get("spans", []))
                     for block in document[npno].get_text("dict")["blocks"]
                     for line in block.get("lines", [])
                     if _normalize_text("".join(span["text"] for span in line.get("spans", []))).strip()
-                ])
+                ], divider_by_page={npno: ndiv})
                 started = False
                 for _, cand_line, cand_spans in page_lines:
                     cbox = pymupdf.Rect(cand_line["bbox"])
@@ -2084,17 +2273,46 @@ def _plan_pdf_insert_at_line(
                     "condensed": True,
                 }
 
-        # Tier 5: ultimate safety net — place cleanly on a wrapped line inside the Skills line's
-        # own right-aligned margin area or slightly tighter bottom margin (never aborting!).
-        fallback_size = max(round(fontsize * 0.85, 2), 7.5)
+        # Tier 5: ultimate safety net — stay cleanly inside the column and never overwrite the next line.
+        col_x0, col_x1, is_two_col = _column_band_for_rect(page, line_box)
+        safe_max = (col_x1 - 6.0) if is_two_col else (page.rect.width - 16)
+        fallback_size = max(round(fontsize * 0.80, 2), 7.0)
+        line_room = max(safe_max - x0, 40.0)
+        compact_fb = ", ".join(skills) + trail_dot
+        while fallback_size > 6.5 and _measure_text(compact_fb, regular_font, fallback_size, reg_fobj) > line_room:
+            fallback_size = round(fallback_size - 0.5, 2)
         tight_y = min(baseline + max(fallback_size * 1.1, 8.5), page.rect.height - 10)
+        if next_line_y0 is not None and tight_y > next_line_y0 - 2.0:
+            # No vertical room below — append tightly on the original baseline instead of colliding with the next line.
+            avail_same = max(safe_max - start_x, 20.0)
+            same_size = max(round(fontsize * 0.72, 2), 6.5)
+            same_text = ", ".join(skills) + trail_dot
+            if _measure_text(sep + same_text, regular_font, same_size, reg_fobj) <= avail_same:
+                return {
+                    "mode": "inline",
+                    "page": page,
+                    "page_number": page_number,
+                    "ref_y": baseline,
+                    "pos": (start_x, baseline),
+                    "text": sep + same_text,
+                    "fontname": regular_font,
+                    "font_source": reg_source,
+                    "fontsize": same_size,
+                    "color": regular_color,
+                    "fallback_font": reg_fallback,
+                    "matched_font": matched_font_display,
+                    "matched_color": matched_color_hex,
+                    "redact_rect": redact_period_rect,
+                    "bg_color": bg_color,
+                    "condensed": True,
+                }
         return {
             "mode": "inline",
             "page": page,
             "page_number": page_number,
             "ref_y": baseline,
             "pos": (x0, tight_y),
-            "text": ", ".join(skills) + trail_dot,
+            "text": compact_fb,
             "fontname": regular_font,
             "font_source": reg_source,
             "fontsize": fallback_size,
@@ -2591,6 +2809,11 @@ def generate_ats_docx(
     normal.font.color.rgb = body_rgb
     normal.paragraph_format.space_after = Pt(3)
     normal.paragraph_format.line_spacing = 1.15
+    if "List Bullet" in doc.styles:
+        lb = doc.styles["List Bullet"]
+        lb.font.name = body_font
+        lb.font.size = Pt(body_size)
+        lb.font.color.rgb = body_rgb
 
     name = (contact or {}).get("name") or "Candidate Resume"
     heading = doc.add_paragraph()

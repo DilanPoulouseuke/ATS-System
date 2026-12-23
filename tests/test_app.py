@@ -1986,3 +1986,226 @@ def test_ai_edits_all_apply_in_tailored_pdf_matching_style_and_no_json_report(cl
         rgb = (sp["color"] >> 16 & 255, sp["color"] >> 8 & 255, sp["color"] & 255)
         assert rgb == (0x2B, 0x3A, 0x4A), f"{needle} color mismatch: {rgb}"
     out_doc.close()
+
+
+def test_two_column_pdf_summary_override_preserves_contact_and_divider():
+    """Exact regression test for two-column resume with Contact (left) beside Summary (right)."""
+    from ats_core.export import _detect_column_divider_x, tailor_pdf
+
+    divider_x = 218.0
+    pdf = pymupdf.open()
+    pg = pdf.new_page(width=595, height=842)
+    pg.insert_text((38, 56), "Pooja E", fontsize=18, fontname="tibo")
+    # Horizontal top rule + split vertical divider (top Contact/Summary segment + main body segment)
+    pg.draw_line((38, 70), (555, 70), color=(0.2, 0.2, 0.2), width=0.8)
+    pg.draw_line((divider_x, 70), (divider_x, 165), color=(0.2, 0.2, 0.2), width=0.8)
+    pg.draw_line((divider_x, 180), (divider_x, 760), color=(0.2, 0.2, 0.2), width=0.8)
+
+    # Left column: Contact (same baselines as right-column Summary!)
+    pg.insert_text((38, 92), "Contact", fontsize=13, fontname="tibo")
+    pg.insert_text((58, 114), "+91 98765 43210", fontsize=9.5, fontname="tiro")
+    pg.insert_text((58, 132), "pooja.e@example.com", fontsize=9.5, fontname="tiro")
+    pg.insert_text((58, 150), "Chennai, India", fontsize=9.5, fontname="tiro")
+    pg.draw_line((38, 174), (206, 174), color=(0.4, 0.4, 0.4), width=0.6)
+    pg.insert_text((38, 198), "Technical Skill", fontsize=12, fontname="tibo")
+    pg.insert_text((38, 220), "Cloud Platform (AWS)", fontsize=9.5, fontname="tibo")
+    pg.insert_text((38, 236), "* Compute: EC2, ECS", fontsize=9.5, fontname="tiro")
+    pg.insert_text((38, 254), "Web Server - Nginx", fontsize=9.5, fontname="tiro")
+    pg.draw_line((38, 270), (206, 270), color=(0.4, 0.4, 0.4), width=0.6)
+    pg.insert_text((38, 294), "Education", fontsize=12, fontname="tibo")
+    pg.insert_text((38, 314), "BE - ECE - 8.39 CGPA", fontsize=9.5, fontname="tiro")
+
+    # Right column: Summary + Work Experience
+    pg.insert_text((232, 92), "Summary", fontsize=13, fontname="tibo")
+    pg.insert_text((232, 114), "Junior DevOps Engineer with AWS experience.", fontsize=9.5, fontname="tiro")
+    pg.insert_text((232, 130), "Skilled in Docker and CI/CD pipelines.", fontsize=9.5, fontname="tiro")
+    pg.draw_line((232, 174), (555, 174), color=(0.4, 0.4, 0.4), width=0.6)
+    pg.insert_text((232, 198), "Work Experience", fontsize=12, fontname="tibo")
+    pg.insert_text((232, 220), "Sedin Technologies - Junior DevOps Engineer", fontsize=9.5, fontname="tibo")
+    pg.insert_text((232, 238), "- Containerized internal HR applications", fontsize=9.5, fontname="tiro")
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    # Check divider detection
+    chk = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    assert abs((_detect_column_divider_x(chk[0]) or 0) - divider_x) < 2.0
+    chk.close()
+
+    new_summary = (
+        "Junior DevOps Engineer with hands-on experience in AWS, Docker, CI/CD, and "
+        "Infrastructure as Code using Terraform. Skilled in automating deployment workflows, "
+        "containerizing applications, and building scalable cloud environments to support "
+        "operational efficiency and high availability across production workloads."
+    )
+    out_pdf, skipped = tailor_pdf(pdf_bytes, [], summary_override=new_summary)
+    assert skipped == []
+
+    doc = pymupdf.open(stream=out_pdf, filetype="pdf")
+    page = doc[0]
+    full_text = page.get_text("text")
+
+    # Contact info MUST stay completely intact!
+    assert "+91 98765 43210" in full_text
+    assert "pooja.e@example.com" in full_text
+    assert "Chennai, India" in full_text
+    # Left column sections MUST stay intact!
+    assert "Technical Skill" in full_text
+    assert "Web Server - Nginx" in full_text
+    assert "BE - ECE - 8.39 CGPA" in full_text
+    # Old summary replaced, new summary present!
+    flat_text = " ".join(full_text.split())
+    assert "Junior DevOps Engineer with AWS experience." not in flat_text
+    assert "operational efficiency" in flat_text
+
+    # Every summary word MUST stay strictly RIGHT of the vertical divider line!
+    sum_bottom = 0.0
+    work_top = 999.0
+    for b in page.get_text("dict")["blocks"]:
+        for l in b.get("lines", []):
+            txt = "".join(s["text"] for s in l.get("spans", [])).strip()
+            bx0, by0, bx1, by1 = l["bbox"]
+            if any(tok in txt for tok in ("hands-on", "Terraform", "containerizing", "operational", "production workloads")):
+                assert bx0 >= divider_x, f"Summary line crossed divider ({bx0} < {divider_x}): {txt}"
+                sum_bottom = max(sum_bottom, by1)
+            if "Work Experience" in txt:
+                work_top = min(work_top, by0)
+    assert sum_bottom > 0 and work_top < 999.0
+    assert work_top >= sum_bottom - 1.0, f"Summary overlapped Work Experience: {sum_bottom} > {work_top}"
+    # Vertical divider line MUST survive intact!
+    assert any(
+        abs(((float(dr["rect"].x0) + float(dr["rect"].x1)) / 2.0) - divider_x) < 2.0
+        and (float(dr["rect"].y1) - float(dr["rect"].y0)) >= 200
+        for dr in page.get_drawings()
+        if dr.get("rect") is not None
+    ), "Vertical divider line was erased or lost"
+    doc.close()
+
+
+def test_borderless_and_sidebar_two_column_pdf_summary_isolation():
+    """Borderless 2-column (narrow gutter) and colored-sidebar 2-column resumes keep Contact intact."""
+    from ats_core.export import _detect_column_divider_x, tailor_pdf
+
+    # Case 1: Borderless two-column with a 28pt whitespace gutter (previously < 42pt merge threshold!).
+    pdf1 = pymupdf.open()
+    pg1 = pdf1.new_page(width=595, height=842)
+    pg1.insert_text((36, 80), "Contact", fontsize=12, fontname="tibo")
+    pg1.insert_text((36, 102), "555-123-4567", fontsize=9.5, fontname="tiro")
+    pg1.insert_text((36, 120), "user@domain.com", fontsize=9.5, fontname="tiro")
+    pg1.insert_text((36, 150), "Skills", fontsize=12, fontname="tibo")
+    pg1.insert_text((36, 170), "Python, AWS, Docker", fontsize=9.5, fontname="tiro")
+    # Narrow 28pt gutter after x1 ~= 165 -> right starts at 195
+    pg1.insert_text((195, 80), "Summary", fontsize=12, fontname="tibo")
+    pg1.insert_text((195, 102), "Engineer building cloud services and APIs.", fontsize=9.5, fontname="tiro")
+    pg1.insert_text((195, 120), "Focused on automation and uptime.", fontsize=9.5, fontname="tiro")
+    pg1.insert_text((195, 150), "Experience", fontsize=12, fontname="tibo")
+    pg1.insert_text((195, 170), "- Automated CI/CD deploys with GitHub Actions", fontsize=9.5, fontname="tiro")
+    b1 = pdf1.tobytes()
+    pdf1.close()
+
+    out1, _ = tailor_pdf(b1, [], summary_override="Cloud Engineer automating CI/CD, Docker, and AWS platforms.")
+    d1 = pymupdf.open(stream=out1, filetype="pdf")
+    t1 = d1[0].get_text("text")
+    assert "555-123-4567" in t1
+    assert "user@domain.com" in t1
+    assert "Cloud Engineer automating CI/CD" in t1
+    for b in d1[0].get_text("dict")["blocks"]:
+        for l in b.get("lines", []):
+            txt = "".join(s["text"] for s in l.get("spans", [])).strip()
+            if "Cloud Engineer" in txt:
+                assert l["bbox"][0] >= 185, f"Borderless summary drifted left: {l['bbox']}"
+    d1.close()
+
+    # Case 2: Colored left sidebar (no vertical stroke line).
+    pdf2 = pymupdf.open()
+    pg2 = pdf2.new_page(width=595, height=842)
+    pg2.draw_rect(pymupdf.Rect(0, 0, 195, 842), fill=(0.12, 0.20, 0.32), color=None)
+    pg2.insert_text((24, 80), "Contact", fontsize=12, fontname="hebo", color=(1, 1, 1))
+    pg2.insert_text((24, 102), "alex@mail.com", fontsize=9.5, fontname="helv", color=(1, 1, 1))
+    pg2.insert_text((220, 80), "Summary", fontsize=12, fontname="hebo")
+    pg2.insert_text((220, 102), "Original short summary line.", fontsize=9.5, fontname="helv")
+    pg2.insert_text((220, 140), "Experience", fontsize=12, fontname="hebo")
+    pg2.insert_text((220, 162), "- Shipped cloud services reliably", fontsize=9.5, fontname="helv")
+    b2 = pdf2.tobytes()
+    pdf2.close()
+
+    chk2 = pymupdf.open(stream=b2, filetype="pdf")
+    assert abs((_detect_column_divider_x(chk2[0]) or 0) - 195.0) < 2.0
+    chk2.close()
+
+    out2, _ = tailor_pdf(b2, [], summary_override="Senior Engineer specializing in distributed cloud systems and automation.")
+    d2 = pymupdf.open(stream=out2, filetype="pdf")
+    assert "alex@mail.com" in d2[0].get_text("text")
+    assert "Senior Engineer specializing" in d2[0].get_text("text")
+    assert "Original short summary line." not in d2[0].get_text("text")
+    d2.close()
+
+
+def test_two_column_pdf_skills_not_cut_off_by_opposite_column():
+    """Left-column Skills section keeps reading even when Work Experience sits beside it."""
+    from ats_core.export import parse_pdf_resume_structure
+
+    pdf = pymupdf.open()
+    pg = pdf.new_page(width=595, height=842)
+    pg.draw_line((215, 60), (215, 760), color=(0.2, 0.2, 0.2), width=0.8)
+    # Right column heading at SAME y as left column Technical Skills!
+    pg.insert_text((36, 90), "Technical Skills", fontsize=12, fontname="tibo")
+    pg.insert_text((36, 112), "Cloud: AWS, EC2, S3", fontsize=9.5, fontname="tiro")
+    pg.insert_text((36, 130), "Containers: Docker, Kubernetes", fontsize=9.5, fontname="tiro")
+    pg.insert_text((36, 148), "CI/CD: Jenkins, GitHub Actions", fontsize=9.5, fontname="tiro")
+    pg.insert_text((36, 178), "Education", fontsize=12, fontname="tibo")
+    pg.insert_text((36, 198), "B.Tech CS - 2024", fontsize=9.5, fontname="tiro")
+    # Right column
+    pg.insert_text((232, 90), "Work Experience", fontsize=12, fontname="tibo")
+    pg.insert_text((232, 112), "- Deployed microservices on ECS", fontsize=9.5, fontname="tiro")
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    struct = parse_pdf_resume_structure(pdf_bytes)
+    assert struct is not None
+    labels = [g.get("label") for g in struct.get("skills_groups", [])]
+    assert "Cloud" in labels
+    assert "Containers" in labels
+    assert "CI/CD" in labels
+    assert not any("Deployed" in (g.get("full_text") or "") for g in struct.get("skills_groups", []))
+
+
+def test_docx_two_column_table_summary_override_preserves_contact_and_style():
+    """DOCX resumes built with a 2-column table keep Contact cell untouched and match body style."""
+    from docx import Document
+    from docx.shared import Pt, RGBColor
+    from ats_core.export import add_skills_to_docx
+
+    doc = Document()
+    tbl = doc.add_table(rows=1, cols=2)
+    left = tbl.cell(0, 0)
+    lp = left.paragraphs[0]
+    lp.add_run("Contact").bold = True
+    left.add_paragraph("pooja@example.com")
+    left.add_paragraph("+91 98765 43210")
+
+    right = tbl.cell(0, 1)
+    rp = right.paragraphs[0]
+    rp.add_run("Summary").bold = True
+    sb = right.add_paragraph()
+    r = sb.add_run("Old summary text.")
+    r.font.name = "Georgia"
+    r.font.size = Pt(10)
+    r.font.color.rgb = RGBColor(0x22, 0x33, 0x44)
+    r.bold = False
+
+    buf = io.BytesIO()
+    doc.save(buf)
+
+    out_bytes = add_skills_to_docx(
+        buf.getvalue(),
+        [],
+        summary_override="Updated DevOps summary tailored for cloud automation.",
+    )
+    out_doc = Document(io.BytesIO(out_bytes))
+    assert "pooja@example.com" in out_doc.tables[0].cell(0, 0).text
+    assert "+91 98765 43210" in out_doc.tables[0].cell(0, 0).text
+    sum_para = out_doc.tables[0].cell(0, 1).paragraphs[1]
+    assert sum_para.text == "Updated DevOps summary tailored for cloud automation."
+    assert sum_para.runs[0].font.name == "Georgia"
+    assert sum_para.runs[0].bold is False
+    assert str(sum_para.runs[0].font.color.rgb) == "223344"
