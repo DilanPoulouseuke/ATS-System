@@ -132,6 +132,7 @@ WEIGHTS = {  # sums to 100
 }
 
 _YEARS_RE = re.compile(r"\b(\d{1,2})\s*(?:\+|plus|\s*(?:-|to|–)\s*\d{1,2})?\s*years?\b", re.I)
+_YEARS_RANGE_RE = re.compile(r"\b(\d{1,2})\s*(?:-|–|—|to)\s*\d{1,2}\s*\+?\s*years?\b", re.I)
 _YEAR_RANGE_RE = re.compile(
     r"\b((?:19|20)\d{2})\s*(?:-|–|—|to)\s*((?:19|20)\d{2}|present|current|now)\b", re.I
 )
@@ -514,7 +515,16 @@ def _extract_degree(text: str):
 
 
 def _experience_check(resume_text: str, job_text: str) -> dict:
-    jd_matches = [int(m.group(1)) for m in _YEARS_RE.finditer(job_text) if 0 < int(m.group(1)) <= 20]
+    range_matches = list(_YEARS_RANGE_RE.finditer(job_text))
+    jd_text_without_ranges = _YEARS_RANGE_RE.sub(" ", job_text)
+    jd_matches = [
+        int(m.group(1)) for m in range_matches
+        if 0 < int(m.group(1)) <= 20
+    ]
+    jd_matches.extend(
+        int(m.group(1)) for m in _YEARS_RE.finditer(jd_text_without_ranges)
+        if 0 < int(m.group(1)) <= 20
+    )
     required = max(jd_matches) if jd_matches else None
 
     explicit = [int(m.group(1)) for m in _YEARS_RE.finditer(resume_text) if 0 < int(m.group(1)) <= 35]

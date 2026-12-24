@@ -278,6 +278,16 @@ def test_experience_education_and_layout_checks():
     assert any("Multi-column" in t for t in tips)
     assert any("6+ years" in t for t in tips)
 
+    range_res = score(
+        resume,
+        "3-8+ years experience in Data Analysis, BIE, or Technical Customer Advisory roles.",
+        contact,
+        writing,
+    )
+    assert range_res["experience_check"]["required"] == 3
+    assert range_res["experience_check"]["estimated"] == 2
+    assert range_res["experience_check"]["met"] is False
+
 
 def test_toggleable_rewrites_on_download(client):
     r = client.post(
