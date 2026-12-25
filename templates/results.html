@@ -644,16 +644,21 @@
     try {
       sessionStorage.removeItem("ats-draft-jd");
       var histKey = "ats-history";
+      var histTtl = 60 * 60 * 1000;
+      var nowMs = Date.now();
       var raw = localStorage.getItem(histKey);
       var list = raw ? JSON.parse(raw) : [];
       var tok = form.dataset.token;
-      list = list.filter(function (x) { return x.token !== tok; });
+      list = list.filter(function (x) {
+        return x && x.token !== tok && x.ts && (nowMs - x.ts) < histTtl;
+      });
       list.unshift({
         token: tok,
         filename: form.dataset.filename || "resume",
         total: parseInt(form.dataset.baseScore || "0", 10),
         pack: form.dataset.pack || "All skills",
-        when: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+        ts: nowMs,
+        when: new Date(nowMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
       });
       localStorage.setItem(histKey, JSON.stringify(list.slice(0, 8)));
     } catch (e) {}

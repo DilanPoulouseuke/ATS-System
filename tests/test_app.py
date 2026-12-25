@@ -122,6 +122,32 @@ def test_contact_detects_pdf_hyperlinks_and_header_labels():
     assert "LinkedIn" in c_label["links"] and "GitHub" in c_label["links"]
 
 
+def test_expired_result_purged_on_load_and_history_ttl_in_templates(client, tmp_path):
+    import os
+    import time
+
+    r = client.post(
+        "/analyze",
+        data={"resume_file": (make_docx(), "r.docx"), "job_description": JD},
+        content_type="multipart/form-data",
+    )
+    token = r.headers["Location"].rsplit("/", 1)[1]
+    json_path = tmp_path / f"{token}.json"
+    src_path = tmp_path / f"{token}.source.docx"
+    assert json_path.exists() and src_path.exists()
+
+    # Backdate mtime beyond 1-hour TTL -> _load() must immediately delete and return 404.
+    old_ts = time.time() - (appmod.RESULT_TTL + 60)
+    os.utime(json_path, (old_ts, old_ts))
+    assert client.get(f"/results/{token}").status_code == 404
+    assert not json_path.exists() and not src_path.exists()
+
+    # Confirm browser history enforces the same 1-hour TTL via numeric `ts`.
+    home_html = client.get("/").get_data(as_text=True)
+    assert "HISTORY_TTL_MS" in home_html
+    assert 'typeof item.ts === "number"' in home_html
+
+
 def test_rewrite():
     assert rewrite_bullet("Responsible for developing APIs") == "Developed APIs"
     assert rewrite_bullet("Worked on Docker deployments") == "Built Docker deployments"

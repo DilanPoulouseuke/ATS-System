@@ -140,6 +140,13 @@ def _load(token):
     p = RESULT_DIR / f"{token}.json"
     if not p.exists():
         abort(404)
+    try:
+        if time.time() - p.stat().st_mtime > RESULT_TTL:
+            for stale in RESULT_DIR.glob(f"{token}.*"):
+                stale.unlink(missing_ok=True)
+            abort(404)
+    except OSError:
+        abort(404)
     return json.loads(p.read_text(encoding="utf-8"))
 
 

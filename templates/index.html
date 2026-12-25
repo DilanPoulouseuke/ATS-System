@@ -259,10 +259,20 @@
       }
     });
 
+    var HISTORY_TTL_MS = 60 * 60 * 1000;
+
     function loadHistory() {
       try {
         var raw = localStorage.getItem(HISTORY_KEY);
-        return raw ? JSON.parse(raw) : [];
+        var list = raw ? JSON.parse(raw) : [];
+        var nowMs = Date.now();
+        var fresh = list.filter(function (item) {
+          return item && item.token && typeof item.ts === "number" && (nowMs - item.ts) < HISTORY_TTL_MS;
+        });
+        if (fresh.length !== list.length) {
+          localStorage.setItem(HISTORY_KEY, JSON.stringify(fresh));
+        }
+        return fresh;
       } catch (e) {
         return [];
       }

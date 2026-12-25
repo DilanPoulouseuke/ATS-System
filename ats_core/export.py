@@ -460,26 +460,21 @@ def _pdf_font_info(document, page, span, sample_text: str = "") -> tuple[str, bo
         matched_base = base_name
         font_data = document.extract_font(xref)[3]
         sanitized_sample = _ascii_punct_fallback(sample_text) if sample_text else ""
-        if font_data and (_font_supports_text(font_data, sample_text) or _font_supports_text(font_data, sanitized_sample)):
+        # Raw Type1 (.pfa) subsets re-embedded via PyMuPDF become Type0/Identity-H without valid
+        # /ToUnicode maps under pdfplumber/pdfminer/ATS parsers (producing (cid:0) garbage!).
+        # Skip raw Type1 buffers so we use a real TTF/OTF match (e.g. lmroman10.otf / times.ttf)
+        # or standard-14 font — always 100% readable by every ATS parser.
+        is_type1 = bool(font_data and font_data[:20].startswith(b"%!PS-AdobeFont"))
+        if font_data and not is_type1 and (_font_supports_text(font_data, sample_text) or _font_supports_text(font_data, sanitized_sample)):
             fontname = f"resume_font_{xref}"
             try:
                 fobj = pymupdf.Font(fontbuffer=font_data)
             except Exception:
                 fobj = None
-            is_type1 = font_data[:20].startswith(b"%!PS-AdobeFont")
-            no_space_glyph = bool(is_type1 and b"/space put" not in font_data)
-            space_ratio = 0.34
-            if fobj is not None:
-                try:
-                    adv = float(fobj.glyph_advance(32))
-                    if 0.33 <= adv <= 0.65:
-                        space_ratio = adv
-                except Exception:
-                    pass
             return fontname, False, fobj, {
                 "fontbuffer": font_data,
-                "no_space_glyph": no_space_glyph,
-                "space_ratio": space_ratio,
+                "no_space_glyph": False,
+                "space_ratio": 0.34,
                 "font_obj": fobj,
             }
         if not font_data:
