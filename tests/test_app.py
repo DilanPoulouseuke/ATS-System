@@ -2284,3 +2284,91 @@ def test_docx_two_column_table_summary_override_preserves_contact_and_style():
     assert sum_para.runs[0].font.name == "Georgia"
     assert sum_para.runs[0].bold is False
     assert str(sum_para.runs[0].font.color.rgb) == "223344"
+
+
+def test_pdf_bullet_preserves_glyph_hanging_indent_and_sequential_os_fonts():
+    """Separate-span bullets keep the original marker untouched with exact hanging-indent alignment.
+
+    Also verifies a second sequential rewrite triggering Case B (show_pdf_page) with the same
+    system font does not emit (cid:0) garbage from PyMuPDF Form XObject fontname shadowing.
+    """
+    import pdfplumber
+    from ats_core.export import _find_system_font, tailor_pdf
+
+    reg_font = _find_system_font("TimesNewRoman", False, False, sample_text="\u2022Applied efficiency.")
+    doc = pymupdf.open()
+    page = doc.new_page(width=595.28, height=841.89)
+    if reg_font:
+        page.insert_font(fontname="tmr", fontfile=reg_font)
+        body_fn = "tmr"
+        bullet_ch = "\u2022"
+    else:
+        body_fn = "tiro"
+        bullet_ch = "\u00b7"
+
+    page.insert_text((31.0, 90), "WORK EXPERIENCE", fontsize=11, fontname="tibo")
+    page.insert_text((31.0, 114), bullet_ch, fontsize=11, fontname=body_fn)
+    page.insert_text((43.7, 114), "Developed AI-powered tools to automate repetitive research tasks and streamline workflows.", fontsize=9.5, fontname=body_fn)
+    page.insert_text((31.0, 132), bullet_ch, fontsize=11, fontname=body_fn)
+    page.insert_text((43.7, 132), "Used AI formulas for data preparation, URL analysis, and media outlet tagging to improve dataset", fontsize=9.5, fontname=body_fn)
+    page.insert_text((43.7, 144), "consistency and reliability.", fontsize=9.5, fontname=body_fn)
+    page.insert_text((31.0, 162), bullet_ch, fontsize=11, fontname=body_fn)
+    page.insert_text((43.7, 162), "Improved reporting consistency and reduced manual effort through automation.", fontsize=9.5, fontname=body_fn)
+    page.insert_text((31.0, 186), "TECHNICAL SKILLS", fontsize=11, fontname="tibo")
+    page.insert_text((31.0, 206), "Tools: Python, SQL, Power BI, Excel.", fontsize=9.5, fontname=body_fn)
+    src = doc.tobytes()
+    doc.close()
+
+    rewrites = [
+        (
+            "Used AI formulas for data preparation, URL analysis, and media outlet tagging to improve dataset consistency and reliability.",
+            "Applied AI formulas to automate data preparation, URL analysis, and media outlet tagging, improving dataset consistency and efficiency.",
+        ),
+        (
+            "Improved reporting consistency and reduced manual effort through automation.",
+            "Improved reporting consistency across five client accounts and reduced manual effort by thirty percent through automated Python and Excel validation pipelines.",
+        ),
+    ]
+    out, skipped = tailor_pdf(src, [], rewrites=rewrites)
+    assert skipped == []
+
+    odoc = pymupdf.open(stream=out, filetype="pdf")
+    spans = [
+        s
+        for b in odoc[0].get_text("dict")["blocks"]
+        for l in b.get("lines", [])
+        for s in l.get("spans", [])
+        if s.get("text", "").strip()
+    ]
+    odoc.close()
+
+    bullet_spans = [s for s in spans if s["text"].strip() == bullet_ch]
+    assert len(bullet_spans) == 3
+    for bs in bullet_spans:
+        assert abs(bs["bbox"][0] - 31.0) <= 0.5
+
+    def _find_span(fragment: str) -> dict:
+        norm = fragment.replace(" ", "")
+        return next(
+            s for s in spans
+            if norm in s["text"].replace("\u00a0", " ").replace(" ", "")
+        )
+
+    applied_s = _find_span("Applied AI")
+    efficiency_s = _find_span("efficiency.")
+    improved_s = _find_span("Improved reporting")
+    excel_s = _find_span("Excel validation")
+    skills_s = _find_span("TECHNICAL SKILLS")
+
+    assert abs(applied_s["bbox"][0] - 43.7) <= 0.5
+    assert abs(efficiency_s["bbox"][0] - 43.7) <= 0.5
+    assert abs(improved_s["bbox"][0] - 43.7) <= 0.5
+    assert abs(excel_s["bbox"][0] - 43.7) <= 0.5
+    assert skills_s["bbox"][1] > excel_s["bbox"][3] - 0.5
+
+    with pdfplumber.open(io.BytesIO(out)) as pdfp:
+        extracted = pdfp.pages[0].extract_text() or ""
+    assert "(cid:" not in extracted
+    assert "Applied AI formulas" in extracted
+    assert "Improved reporting consistency" in extracted
+    assert "Excel validation pipelines." in extracted

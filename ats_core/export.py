@@ -262,9 +262,13 @@ _SYSTEM_FONT_ALIASES = {
     "montserrat": ("montserrat",),
     "poppins": ("poppins",),
     "notosans": ("notosans",),
-    # LaTeX serif families -> Computer Modern Unicode if installed, else Times/Liberation Serif
+    # LaTeX serif families -> Computer Modern Unicode / Latin Modern if installed, else Times/Liberation Serif
     "cmr": ("cmunrm", "lmroman", "times", "liberationserif", "dejavuserif"),
+    "cmbx": ("cmunbx", "lmroman", "times", "liberationserif", "dejavuserif"),
+    "cmti": ("cmunti", "lmroman", "times", "liberationserif", "dejavuserif"),
     "lmr": ("lmroman", "cmunrm", "times", "liberationserif", "dejavuserif"),
+    "lmbx": ("lmroman", "cmunbx", "times", "liberationserif", "dejavuserif"),
+    "lmti": ("lmroman", "cmunti", "times", "liberationserif", "dejavuserif"),
     "sfrm": ("cmunrm", "lmroman", "times", "liberationserif", "dejavuserif"),
     "ecrm": ("cmunrm", "lmroman", "times", "liberationserif", "dejavuserif"),
     "latinmodern": ("lmroman", "cmunrm", "times", "liberationserif"),
@@ -490,7 +494,7 @@ def _pdf_font_info(document, page, span, sample_text: str = "") -> tuple[str, bo
         fontname = f"sys_{safe_tag}_{'b' if is_bold else 'r'}{'i' if is_italic else ''}"
         try:
             fobj = pymupdf.Font(fontfile=sys_path)
-            return fontname, False, fobj, {"fontfile": sys_path}
+            return fontname, False, fobj, {"fontfile": sys_path, "font_obj": fobj}
         except Exception:
             pass
 
@@ -498,20 +502,38 @@ def _pdf_font_info(document, page, span, sample_text: str = "") -> tuple[str, bo
     return _standard_font_name(_pdf_font_key(hint), span), True, None, None
 
 
-def _ensure_page_font(page, fontname: str, font_source: dict | None) -> None:
-    """Register fontname on page right before drawing (safe after apply_redactions())."""
+def _ensure_page_font(page, fontname: str, font_source: dict | None) -> str:
+    """Register fontname on page right before drawing (safe after apply_redactions() / show_pdf_page()).
+
+    Returns the effective fontname owned directly by page's /Resources/Font dict.
+    PyMuPDF silently skips insert_font() when a nested Form XObject (from show_pdf_page())
+    already contains the same fontname, which otherwise emits raw CID bytes with no font!
+    """
     if not font_source:
-        return
+        return fontname
+    try:
+        fonts = page.get_fonts(full=True)
+    except Exception:
+        fonts = []
+    if any(f[4] == fontname and f[6] == 0 for f in fonts):
+        return fontname
+    existing_names = {f[4] for f in fonts}
+    effective = fontname
+    if effective in existing_names:
+        idx = 1
+        while f"{fontname}_p{idx}" in existing_names:
+            idx += 1
+        effective = f"{fontname}_p{idx}"
     if "fontfile" in font_source:
-        page.insert_font(fontname=fontname, fontfile=font_source["fontfile"])
+        page.insert_font(fontname=effective, fontfile=font_source["fontfile"])
     elif "fontbuffer" in font_source:
-        page.insert_font(fontname=fontname, fontbuffer=font_source["fontbuffer"])
+        page.insert_font(fontname=effective, fontbuffer=font_source["fontbuffer"])
+    return effective
 
 
 def _pdf_font(document, page, span, sample_text: str = ""):
     fontname, _, _, font_source = _pdf_font_info(document, page, span, sample_text=sample_text)
-    _ensure_page_font(page, fontname, font_source)
-    return fontname
+    return _ensure_page_font(page, fontname, font_source)
 
 
 def _pdf_color(span):
@@ -1225,6 +1247,82 @@ def _wrap_words_to_lines(
     return lines
 
 
+_BULLET_MARKER_CHARS = set("•*▪●◦‣▸►–·\uf0b7\uf0a7\uf0d8-")
+_BULLET_PREFIX_RE = re.compile(r"^([•*▪●◦‣▸►–·\uf0b7\uf0a7\uf0d8]\s*|-\s+)")
+_STRIP_LEADING_BULLET_RE = re.compile(r"^(?:[•*▪●◦‣▸►·\uf0b7\uf0a7\uf0d8]\s*|[-–]\s+)")
+
+
+def _find_bullet_marker_geometry(page, first_box: pymupdf.Rect, first_spans: list[dict], bullet_prefix: str):
+    """Locate (bullet_end_x, text_x0, text_span) so the original bullet glyph stays untouched.
+
+    Works for both separate-span bullets (e.g. LaTeX '•' at x=31 + 'Applied' at x=43.7)
+    and single-span bullets (e.g. '- Responsible for...'). Returns None if inseparable.
+    """
+    if not bullet_prefix or not first_spans:
+        return None
+
+    # Pass 1: separate leading bullet-glyph span(s) followed by text span.
+    saw_bullet = False
+    bullet_end_x = 0.0
+    bullet_bbox = None
+    first_text_span = None
+    for sp in first_spans:
+        raw_t = _normalize_pdf_text(sp.get("text") or "")
+        stripped = raw_t.strip()
+        if not stripped:
+            continue
+        if not saw_bullet and len(stripped) <= 2 and all(ch in _BULLET_MARKER_CHARS for ch in stripped):
+            saw_bullet = True
+            sb = pymupdf.Rect(sp["bbox"])
+            bullet_end_x = max(bullet_end_x, float(sb.x1))
+            bullet_bbox = sb if bullet_bbox is None else (bullet_bbox | sb)
+            continue
+        first_text_span = sp
+        break
+
+    if saw_bullet and first_text_span is not None:
+        sbox = pymupdf.Rect(first_text_span["bbox"])
+        text_x0 = float(sbox.x0)
+        # If the text span starts with leading whitespace, jump to the first real word's x0.
+        if (first_text_span.get("text") or "").startswith((" ", "\t", "\u00a0")):
+            y_mid = (first_box.y0 + first_box.y1) / 2.0
+            try:
+                words = [
+                    w for w in page.get_text("words", clip=sbox)
+                    if w[1] <= y_mid <= w[3] and w[0] >= bullet_end_x - 1.5
+                ]
+                words.sort(key=lambda w: w[0])
+                if words:
+                    text_x0 = float(words[0][0])
+            except Exception:
+                pass
+        if bullet_end_x - 1.5 <= text_x0 < first_box.x1 - 2.0:
+            return bullet_end_x, text_x0, first_text_span
+
+    # Pass 2: single-span bullet where marker and first word share the same span.
+    y_mid = (first_box.y0 + first_box.y1) / 2.0
+    try:
+        words = [
+            w for w in page.get_text("words", clip=first_box)
+            if w[1] <= y_mid <= w[3] and w[0] >= first_box.x0 - 1.0
+        ]
+        words.sort(key=lambda w: w[0])
+    except Exception:
+        words = []
+    if (
+        len(words) >= 2
+        and len(words[0][4]) <= 2
+        and all(ch in _BULLET_MARKER_CHARS for ch in words[0][4])
+    ):
+        b_end = float(words[0][2])
+        t_x0 = float(words[1][0])
+        if b_end <= t_x0 + 0.5 and t_x0 < first_box.x1 - 2.0:
+            t_span = first_text_span or next((sp for sp in first_spans if _span_has_text(sp)), first_spans[0])
+            return b_end, t_x0, t_span
+
+    return None
+
+
 def _locate_pdf_bullet_block(document, page, original: str, improved: str, design: dict | None = None):
     """Locate a single-line OR wrapped multi-line/multi-span PDF bullet block for reflow replacement."""
     divider_x = _detect_column_divider_x(page)
@@ -1252,7 +1350,7 @@ def _locate_pdf_bullet_block(document, page, original: str, improved: str, desig
     for idx, (_, line, spans) in enumerate(page_lines):
         raw_line = _normalize_pdf_text("".join(s.get("text", "") for s in spans)).strip()
         low_line = re.sub(r"\s+", " ", raw_line).lower()
-        stripped_low = re.sub(r"^[•*▪●◦‣▸►–\-]\s*", "", low_line)
+        stripped_low = _STRIP_LEADING_BULLET_RE.sub("", low_line)
         if not (norm_orig in stripped_low or stripped_low.startswith(anchor_3) or (len(anchor_2) >= 10 and stripped_low.startswith(anchor_2))):
             continue
         fbox = pymupdf.Rect(line["bbox"])
@@ -1272,7 +1370,7 @@ def _locate_pdf_bullet_block(document, page, original: str, improved: str, desig
             nraw = _normalize_pdf_text("".join(s.get("text", "") for s in nspans)).strip()
             if not nraw or (nbox.y0 - cbox.y1 > max(lh_cand * 0.65, 6.0)):
                 break
-            if re.match(r"^[•*▪●◦‣▸►–\-]\s+", nraw) or match_top_level_section(nraw) or _is_section_boundary(nraw):
+            if _BULLET_PREFIX_RE.match(nraw) or match_top_level_section(nraw) or _is_section_boundary(nraw):
                 break
             if nbox.x0 > fbox.x0 + 48 or nbox.x0 < fbox.x0 - 20:
                 break
@@ -1292,8 +1390,17 @@ def _locate_pdf_bullet_block(document, page, original: str, improved: str, desig
     first_line, first_spans = block_lines[0]
     first_box = pymupdf.Rect(first_line["bbox"])
     first_raw = _normalize_pdf_text("".join(s.get("text", "") for s in first_spans)).strip()
-    bm = re.match(r"^([•*▪●◦‣▸►–\-]\s*)", first_raw)
+    bm = _BULLET_PREFIX_RE.match(first_raw)
     bullet_prefix = bm.group(1) if bm else ""
+
+    # Preserve the template's original bullet marker pixel-identically whenever separable
+    # so font, glyph size, bullet-to-text gap, and hanging indent match adjacent bullets 100%.
+    bullet_geo = _find_bullet_marker_geometry(page, first_box, first_spans, bullet_prefix) if bullet_prefix else None
+    preserve_bullet = bullet_geo is not None
+    if preserve_bullet:
+        bullet_end_x, text_x0, geo_text_span = bullet_geo
+    else:
+        bullet_end_x, text_x0, geo_text_span = 0.0, first_box.x0, None
 
     # Pick a regular (non-bold) content span across ALL lines of the bullet block,
     # preferring Line 1 so font/size/color match cleanly.
@@ -1308,21 +1415,29 @@ def _locate_pdf_bullet_block(document, page, original: str, improved: str, desig
         reg_span = _pick_regular_span(all_block_spans)
 
     # CRITICAL: always take first_baseline from LINE 1 (first_spans), never from a continuation line!
-    first_alnum = next((sp for sp in first_spans if _span_has_text(sp)), None) or (first_spans[0] if first_spans else None)
+    first_alnum = geo_text_span or next((sp for sp in first_spans if _span_has_text(sp)), None) or (first_spans[0] if first_spans else None)
     if first_alnum and first_alnum.get("origin"):
         first_baseline = float(first_alnum["origin"][1])
     else:
         first_baseline = float(first_box.y1 - 2.0)
 
     fontsize = float(reg_span.get("size", 9.5))
-    line_height = max(fontsize * 1.22, first_box.height)
+    # Match the resume's own measured baseline pitch when the original bullet spans 2+ lines.
+    baselines = []
+    for _, bsps in block_lines:
+        fa = next((sp for sp in bsps if _span_has_text(sp)), None) or (bsps[0] if bsps else None)
+        if fa and fa.get("origin"):
+            baselines.append(float(fa["origin"][1]))
+    measured_dys = [b2 - b1 for b1, b2 in zip(baselines, baselines[1:]) if fontsize * 0.9 <= (b2 - b1) <= fontsize * 2.0]
+    if measured_dys:
+        measured_dys.sort()
+        line_height = max(min(measured_dys[len(measured_dys) // 2], fontsize * 1.55), fontsize * 1.08)
+    else:
+        line_height = max(fontsize * 1.22, min(first_box.height, fontsize * 1.45))
 
     union_rect = pymupdf.Rect(first_box)
     for bline, _ in block_lines[1:]:
         union_rect |= pymupdf.Rect(bline["bbox"])
-    cont_x0 = pymupdf.Rect(block_lines[1][0]["bbox"]).x0 if len(block_lines) > 1 else first_box.x0
-    if bullet_prefix and len(block_lines) == 1:
-        cont_x0 = first_box.x0
 
     col_x0, col_x1, is_two_col = _column_band_for_rect(page, union_rect)
     # Clamp union_rect strictly inside its column so redaction never erases the divider or neighbor column.
@@ -1336,21 +1451,53 @@ def _locate_pdf_bullet_block(document, page, original: str, improved: str, desig
     elif right_limit < first_box.x0 + 180 and _page_is_single_column_below(page, union_rect.y1):
         right_limit = page.rect.width - 36
 
-    new_text = (bullet_prefix + improved.strip()) if bullet_prefix else improved.strip()
+    cleaned_improved = improved.strip()
+    if bullet_prefix:
+        cleaned_improved = _STRIP_LEADING_BULLET_RE.sub("", cleaned_improved).strip() or cleaned_improved
+    new_text = cleaned_improved if preserve_bullet else ((bullet_prefix + cleaned_improved) if bullet_prefix else cleaned_improved)
     fontname, used_fallback, font_obj, font_source = _pdf_font_info(document, page, reg_span, sample_text=new_text)
     new_text = _sanitize_text_for_font(new_text, font_obj, font_source)
-    cont_x0 = pymupdf.Rect(block_lines[1][0]["bbox"]).x0 if len(block_lines) > 1 else first_box.x0
-    if bullet_prefix and len(block_lines) == 1:
+
+    if len(block_lines) > 1:
+        cont_spans = block_lines[1][1]
+        cont_text_sp = next((sp for sp in cont_spans if _span_has_text(sp)), None) or cont_spans[0]
+        cont_x0 = float(cont_text_sp["bbox"][0])
+        line2_y0 = float(pymupdf.Rect(block_lines[1][0]["bbox"]).y0)
+    elif preserve_bullet:
+        # Exact hanging indent: wrapped continuation lines align directly under line 1's first word.
+        cont_x0 = text_x0
+        line2_y0 = None
+    elif bullet_prefix:
         cont_x0 = first_box.x0 + _measure_text(bullet_prefix, fontname, fontsize, font_obj)
+        line2_y0 = None
+    else:
+        cont_x0 = first_box.x0
+        line2_y0 = None
+
+    first_x0 = text_x0 if preserve_bullet else first_box.x0
+    if is_two_col:
+        first_x0 = max(first_x0, col_x0 + 1.0)
+        cont_x0 = max(cont_x0, col_x0 + 1.0)
+
+    # Guard: if the computed redaction start would leave no text width, fall back to full-line replacement.
+    if preserve_bullet:
+        text_redact_x0 = max(first_x0 - 0.6, bullet_end_x + 0.3)
+        if text_redact_x0 >= union_rect.x1 - 2.0:
+            preserve_bullet = False
+            new_text = bullet_prefix + cleaned_improved
+            first_x0 = max(first_box.x0, col_x0 + 1.0) if is_two_col else first_box.x0
+            if len(block_lines) == 1:
+                cont_x0 = first_x0 + _measure_text(bullet_prefix, fontname, fontsize, font_obj)
+
     bg_color = _sample_background_color(page, union_rect)
-    return {
+    plan = {
         "mode": "block_reflow",
         "block_rect": union_rect,
         "col_x0": col_x0,
         "col_x1": col_x1,
         "is_two_col": is_two_col,
-        "first_x0": max(first_box.x0, col_x0 + 1.0) if is_two_col else first_box.x0,
-        "cont_x0": max(cont_x0, col_x0 + 1.0) if is_two_col else cont_x0,
+        "first_x0": first_x0,
+        "cont_x0": cont_x0,
         "right_limit": right_limit,
         "first_baseline": first_baseline,
         "new_text": new_text,
@@ -1364,6 +1511,12 @@ def _locate_pdf_bullet_block(document, page, original: str, improved: str, desig
         "tinted": _is_tinted(bg_color),
         "fallback_font": used_fallback,
     }
+    if preserve_bullet:
+        plan["preserve_bullet"] = True
+        plan["bullet_redact_x0"] = max(first_x0 - 0.6, bullet_end_x + 0.3)
+        plan["first_line_y1"] = float(first_box.y1)
+        plan["line2_y0"] = line2_y0
+    return plan
 
 
 def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
@@ -1402,6 +1555,33 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
     )
     if plan.get("min_redact_y0") is not None:
         pad_rect.y0 = max(pad_rect.y0, float(plan["min_redact_y0"]))
+
+    # Keep the original bullet glyph strictly outside the redaction rect(s) when separable.
+    redact_rects = [pad_rect]
+    keep_bullet_rect = None
+    if plan.get("preserve_bullet") and plan.get("bullet_redact_x0") is not None:
+        bx0 = min(max(float(plan["bullet_redact_x0"]), pad_rect.x0), pad_rect.x1 - 1.0)
+        line2_y0 = plan.get("line2_y0")
+        if line2_y0 is None or cont_x0 >= bx0 - 0.5:
+            # Hanging indent (or single line): bullet gutter is clear for the full block height.
+            redact_rects = [pymupdf.Rect(bx0, pad_rect.y0, pad_rect.x1, pad_rect.y1)]
+            keep_bullet_rect = pymupdf.Rect(col_x0, pad_rect.y0, bx0, pad_rect.y1)
+        else:
+            # Non-hanging bullet: preserve bullet on line 1, redact full width on lines 2+.
+            split_y12 = min(max(float(plan.get("first_line_y1", pad_rect.y1)), float(line2_y0) - 0.3), float(line2_y0))
+            split_y12 = max(pad_rect.y0 + 1.0, min(split_y12, pad_rect.y1))
+            redact_rects = [
+                pymupdf.Rect(bx0, pad_rect.y0, pad_rect.x1, split_y12),
+                pymupdf.Rect(pad_rect.x0, split_y12, pad_rect.x1, pad_rect.y1),
+            ]
+            keep_bullet_rect = pymupdf.Rect(col_x0, pad_rect.y0, bx0, split_y12)
+
+    def _apply_block_redactions(target_page) -> None:
+        for rr in redact_rects:
+            if rr.width > 0.2 and rr.height > 0.2:
+                target_page.add_redact_annot(rr, fill=bg_color, cross_out=False)
+        target_page.apply_redactions(images=0, graphics=0)
+
     drawn_bottom = first_baseline + (len(lines) - 1) * line_height + fontsize * 0.28
     needed_height = len(lines) * line_height
     old_height = max(pad_rect.height, line_height)
@@ -1409,13 +1589,12 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
 
     # Case A: fits inside existing block height — clean in-place redact + redraw strictly inside column.
     if extra_needed <= 2.5:
-        page.add_redact_annot(pad_rect, fill=bg_color, cross_out=False)
-        page.apply_redactions(images=0, graphics=0)
-        _ensure_page_font(page, fontname, font_source)
+        _apply_block_redactions(page)
+        eff_font = _ensure_page_font(page, fontname, font_source)
         y = first_baseline
         for idx, tline in enumerate(lines):
             lx = first_x0 if idx == 0 else cont_x0
-            _draw_text_safe(page, (lx, y), tline, fontname=fontname, fontsize=fontsize, color=color, font_source=font_source)
+            _draw_text_safe(page, (lx, y), tline, fontname=eff_font, fontsize=fontsize, color=color, font_source=font_source)
             y += line_height
         return
 
@@ -1425,9 +1604,8 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
     col_bottom = _column_content_bottom(page, col_x0, col_x1) if is_two_col else _page_content_bottom(page)
     can_shift = (col_bottom + shift_pt <= h - 14) and (is_two_col or _page_is_single_column_below(page, pad_rect.y1))
     if can_shift:
-        # Redact ONLY the old block inside this column on the snapshot copy.
-        page.add_redact_annot(pad_rect, fill=bg_color, cross_out=False)
-        page.apply_redactions(images=0, graphics=0)
+        # Redact ONLY the old text inside this column on the snapshot copy (bullet marker stays untouched).
+        _apply_block_redactions(page)
         src_bytes = document.tobytes()
         orig_links = list(page.get_links())
         new_page = document.new_page(pno=page_number, width=w, height=h)
@@ -1466,12 +1644,22 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
         if split_top > 0.5:
             _paste_region(pymupdf.Rect(col_x0, 0, col_x1, split_top), pymupdf.Rect(col_x0, 0, col_x1, split_top))
 
+        # Copy the preserved original bullet glyph band seamlessly at exact original coordinates.
+        if keep_bullet_rect is not None and keep_bullet_rect.width > 0.5 and keep_bullet_rect.height > 0.5:
+            kb = pymupdf.Rect(
+                keep_bullet_rect.x0,
+                max(keep_bullet_rect.y0, split_top),
+                keep_bullet_rect.x1,
+                min(keep_bullet_rect.y1, split_bot),
+            )
+            _paste_region(kb, kb)
+
         # Draw wrapped replacement block strictly inside the edited column.
-        _ensure_page_font(new_page, fontname, font_source)
+        eff_font = _ensure_page_font(new_page, fontname, font_source)
         y = first_baseline
         for idx, tline in enumerate(lines):
             lx = first_x0 if idx == 0 else cont_x0
-            _draw_text_safe(new_page, (lx, y), tline, fontname=fontname, fontsize=fontsize, color=color, font_source=font_source)
+            _draw_text_safe(new_page, (lx, y), tline, fontname=eff_font, fontsize=fontsize, color=color, font_source=font_source)
             y += line_height
 
         # Shift ONLY this column's lower slice downward.
@@ -1511,13 +1699,12 @@ def _apply_pdf_block_reflow(document, page_number: int, plan: dict) -> None:
         if len(cand_lines) * cand_lh <= old_height + 2.5:
             break
 
-    page.add_redact_annot(pad_rect, fill=bg_color, cross_out=False)
-    page.apply_redactions(images=0, graphics=0)
-    _ensure_page_font(page, fontname, font_source)
+    _apply_block_redactions(page)
+    eff_font = _ensure_page_font(page, fontname, font_source)
     y = first_baseline
     for idx, tline in enumerate(chosen_lines):
         lx = first_x0 if idx == 0 else cont_x0
-        _draw_text_safe(page, (lx, y), tline, fontname=fontname, fontsize=chosen_size, color=color, font_source=font_source)
+        _draw_text_safe(page, (lx, y), tline, fontname=eff_font, fontsize=chosen_size, color=color, font_source=font_source)
         y += chosen_lh
 
 
@@ -1729,13 +1916,13 @@ def _apply_pdf_summary_override(document, summary_override: str, design: dict | 
         if split_y > 0.5:
             _paste_band(pymupdf.Rect(col_x0, 0, col_x1, split_y), pymupdf.Rect(col_x0, 0, col_x1, split_y))
 
-        _ensure_page_font(new_page, h_font, h_src)
-        _ensure_page_font(new_page, b_font, b_src)
+        eff_h_font = _ensure_page_font(new_page, h_font, h_src)
+        eff_b_font = _ensure_page_font(new_page, b_font, b_src)
         hy = split_y + h_size + 1.0
-        _draw_text_safe(new_page, (x0, hy), "SUMMARY", fontname=h_font, fontsize=h_size, color=_pdf_color(bold_span), font_source=h_src)
+        _draw_text_safe(new_page, (x0, hy), "SUMMARY", fontname=eff_h_font, fontsize=h_size, color=_pdf_color(bold_span), font_source=h_src)
         by = hy + b_lh + 2.0
         for tline in lines:
-            _draw_text_safe(new_page, (x0, by), tline, fontname=b_font, fontsize=b_size, color=_pdf_color(reg_span), font_source=b_src)
+            _draw_text_safe(new_page, (x0, by), tline, fontname=eff_b_font, fontsize=b_size, color=_pdf_color(reg_span), font_source=b_src)
             by += b_lh
 
         tail_end = max(split_y, h - insert_height)
@@ -1777,12 +1964,12 @@ def _replace_pdf_bullets(document, rewrites, strict: bool = False, design: dict 
                 bounds.y1 += 0.5
                 page.add_redact_annot(bounds, fill=plan["bg_color"], cross_out=False)
                 page.apply_redactions(images=0, graphics=0)
-                _ensure_page_font(page, plan["fontname"], plan.get("font_source"))
+                eff_font = _ensure_page_font(page, plan["fontname"], plan.get("font_source"))
                 _draw_text_safe(
                     page,
                     (bounds.x0 + 0.5, plan["baseline"]),
                     plan["text"],
-                    fontname=plan["fontname"],
+                    fontname=eff_font,
                     fontsize=plan["fontsize"],
                     color=plan["color"],
                     font_source=plan.get("font_source"),
@@ -2416,29 +2603,28 @@ def _apply_pdf_plan(plan: dict) -> None:
         page.add_redact_annot(pad, fill=plan.get("bg_color", (1, 1, 1)), cross_out=False)
         page.apply_redactions(images=0, graphics=0)
     if plan["mode"] == "inline":
-        _ensure_page_font(page, plan["fontname"], plan.get("font_source"))
+        eff_font = _ensure_page_font(page, plan["fontname"], plan.get("font_source"))
         _draw_text_safe(
             page, plan["pos"], plan["text"],
-            fontname=plan["fontname"], fontsize=plan["fontsize"], color=plan["color"],
+            fontname=eff_font, fontsize=plan["fontsize"], color=plan["color"],
             font_source=plan.get("font_source"),
         )
     elif plan["mode"] == "multi":
         sources = plan.get("font_sources") or {}
-        for fname, fsrc in sources.items():
-            _ensure_page_font(page, fname, fsrc)
+        eff_map = {fname: _ensure_page_font(page, fname, fsrc) for fname, fsrc in sources.items()}
         for pos, text_line, fname, fsize, fcolor in plan["ops"]:
-            _draw_text_safe(page, pos, text_line, fontname=fname, fontsize=fsize, color=fcolor, font_source=sources.get(fname))
+            _draw_text_safe(page, pos, text_line, fontname=eff_map.get(fname, fname), fontsize=fsize, color=fcolor, font_source=sources.get(fname))
     else:
-        _ensure_page_font(page, plan["bold_font"], plan.get("bold_source"))
-        _ensure_page_font(page, plan["regular_font"], plan.get("regular_source"))
+        eff_bold = _ensure_page_font(page, plan["bold_font"], plan.get("bold_source"))
+        eff_reg = _ensure_page_font(page, plan["regular_font"], plan.get("regular_source"))
         _draw_text_safe(
             page, plan["label_pos"], plan["label"],
-            fontname=plan["bold_font"], fontsize=plan["label_size"], color=plan["bold_color"],
+            fontname=eff_bold, fontsize=plan["label_size"], color=plan["bold_color"],
             font_source=plan.get("bold_source"),
         )
         _draw_text_safe(
             page, plan["value_pos"], plan["values"],
-            fontname=plan["regular_font"], fontsize=plan["fontsize"], color=plan["regular_color"],
+            fontname=eff_reg, fontsize=plan["fontsize"], color=plan["regular_color"],
             font_source=plan.get("regular_source"),
         )
 
@@ -2720,12 +2906,11 @@ def tailor_pdf(
 
                     # Draw any inline portion on the original baseline + extra wrapped lines in the opened gap.
                     sp_sources = sp.get("font_sources") or {}
-                    for fname, fsrc in sp_sources.items():
-                        _ensure_page_font(new_page, fname, fsrc)
+                    eff_map = {fname: _ensure_page_font(new_page, fname, fsrc) for fname, fsrc in sp_sources.items()}
                     for pos, text_line, fname, fsize, fcolor in sp.get("inline_ops", []):
-                        _draw_text_safe(new_page, (pos[0], pos[1] + cumulative), text_line, fontname=fname, fontsize=fsize, color=fcolor, font_source=sp_sources.get(fname))
+                        _draw_text_safe(new_page, (pos[0], pos[1] + cumulative), text_line, fontname=eff_map.get(fname, fname), fontsize=fsize, color=fcolor, font_source=sp_sources.get(fname))
                     for pos, text_line, fname, fsize, fcolor in sp.get("extra_ops", []):
-                        _draw_text_safe(new_page, (pos[0], pos[1] + cumulative), text_line, fontname=fname, fontsize=fsize, color=fcolor, font_source=sp_sources.get(fname))
+                        _draw_text_safe(new_page, (pos[0], pos[1] + cumulative), text_line, fontname=eff_map.get(fname, fname), fontsize=fsize, color=fcolor, font_source=sp_sources.get(fname))
 
                     cumulative += sh
                     src_cursor = sy
